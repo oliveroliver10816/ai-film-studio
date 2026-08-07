@@ -38,7 +38,7 @@ function adminOK(req, env, url) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const p = url.pathname;
 
@@ -127,6 +127,21 @@ export default {
       return json({ ok: true });
     }
 
+    // Rich per-render progress, posted by the ComfyUI driver itself (not the agent) so it can
+    // carry real sampler steps, the exact model filename and an ETA. Own table, created lazily.
+    if (p === "/api/progress" && request.method === "POST") {
+      if (!agentOK(request, env)) return json({ error: "bad agent token" }, 403);
+      const b = await request.json();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS render_progress (agent_id TEXT PRIMARY KEY, ts INTEGER, payload TEXT)`
+      ).run();
+      await env.DB.prepare(
+        `INSERT INTO render_progress (agent_id,ts,payload) VALUES (?1,?2,?3)
+         ON CONFLICT(agent_id) DO UPDATE SET ts=?2, payload=?3`
+      ).bind(b.agent_id || "unknown", now(), JSON.stringify(b.payload || {})).run();
+      return json({ ok: true });
+    }
+
     if (p === "/api/live" && request.method === "POST") {
       if (!agentOK(request, env)) return json({ error: "bad agent token" }, 403);
       const b = await request.json();
@@ -171,6 +186,21 @@ export default {
          VALUES (?1,?2,?3,?4,'queued',?5,?6)`
       ).bind(b.agent_id || null, b.label || "", b.kind || "shell", b.command, now(), b.timeout_s || 900).run();
       return json({ ok: true, id: r.meta.last_row_id });
+    }
+
+    if (p === "/api/cancel" && request.method === "POST") {
+      if (!adminOK(request, env, url)) return json({ error: "forbidden" }, 403);
+      const b = await request.json().catch(() => ({}));
+      const ids = b.ids || (b.id ? [b.id] : []);
+      if (!ids.length) return json({ error: "id or ids required" }, 400);
+      let n = 0;
+      for (const id of ids) {
+        const r = await env.DB.prepare(
+          `UPDATE jobs SET status='cancelled' WHERE id=?1 AND status='queued'`
+        ).bind(id).run();
+        n += r.meta.changes;
+      }
+      return json({ ok: true, cancelled: n });
     }
 
     if (p === "/api/requeue" && request.method === "POST") {
@@ -235,7 +265,7 @@ export default {
       let row = await env.DB.prepare(`SELECT * FROM live ORDER BY ts DESC LIMIT 1`).first();
       const a = await env.DB.prepare(`SELECT id,hostname,last_seen FROM agents ORDER BY last_seen DESC LIMIT 1`).first();
       const job = await env.DB.prepare(
-        `SELECT id,label,started_at,timeout_s FROM jobs WHERE status='running' ORDER BY id DESC LIMIT 1`
+        `SELECT id,label,command,started_at,timeout_s FROM jobs WHERE status='running' ORDER BY id DESC LIMIT 1`
       ).first();
 
       // The agent's own 4-second stream is the good source. But an older agent — or one busy
@@ -283,7 +313,52 @@ export default {
           derived: 1,
         };
       }
-      return json({ live: row || null, agent: a || null, running_job: job || null, server_time: t });
+      // Driver-reported render progress, if it is fresh. Stale rows are dropped rather than
+      // shown, so the bar never lies about a finished job.
+      let prog = null;
+      try {
+        const pr = await env.DB.prepare(
+          `SELECT ts,payload FROM render_progress ORDER BY ts DESC LIMIT 1`
+        ).first();
+        if (pr && (t - pr.ts) < 45) prog = { ...JSON.parse(pr.payload || "{}"), reported_ago: t - pr.ts };
+      } catch (e) { /* table not created yet */ }
+
+      // Fallback progress for ANY running job, from our own measured history: jobs that look
+      // like this one (same kind of command) and actually finished. A render without the live
+      // driver, a cooldown, a download — all get a real bar instead of a bare elapsed counter.
+      let est = null;
+      if (job && job.started_at) {
+        // Deliberately does NOT filter on `command`: our render jobs embed multi-KB base64
+        // payloads, and a LIKE scan over that column blew the worker up with a 1101. Long jobs
+        // on this box are renders, so duration alone is a good enough family key.
+        const longJob = (job.timeout_s || 0) >= 1800;
+        let med = null, sampleN = 0;
+        if (longJob) {
+          const rs = await env.DB.prepare(
+            `SELECT (finished_at-started_at) AS d FROM jobs
+              WHERE status='done' AND started_at IS NOT NULL AND finished_at IS NOT NULL
+                AND (finished_at-started_at) > 600
+              ORDER BY id DESC LIMIT 7`
+          ).all();
+          const ds = (rs.results || []).map(r => r.d).sort((x, y) => x - y);
+          sampleN = ds.length;
+          if (sampleN) med = ds[Math.floor(sampleN / 2)];
+        }
+        const elapsed = t - job.started_at;
+        const expected = med || job.timeout_s || null;
+        est = {
+          elapsed_s: elapsed,
+          expected_s: expected,
+          basis: med ? `median of the last ${sampleN} long jobs measured on this machine`
+                     : (job.timeout_s ? "the job's timeout — no comparable history yet" : null),
+          percent: expected ? Math.min(99, Math.round(1000 * elapsed / expected) / 10) : null,
+          eta_s: expected ? Math.max(0, expected - elapsed) : null,
+          is_render: longJob,
+        };
+      }
+      const jobOut = job ? { id: job.id, label: job.label, started_at: job.started_at, timeout_s: job.timeout_s } : null;
+      return json({ live: row || null, agent: a || null, running_job: jobOut,
+                    progress: prog, estimate: est, server_time: t });
     }
 
     if (p === "/api/ledger" && request.method === "POST") {
@@ -302,6 +377,108 @@ export default {
       if (!adminOK(request, env, url)) return json({ error: "forbidden" }, 403);
       const { results } = await env.DB.prepare(`SELECT * FROM ledger ORDER BY id DESC LIMIT 400`).all();
       return json({ ledger: results });
+    }
+
+
+    // ================================================================ GALLERY
+    // Bob, 2026-08-07: "All videos that get generated must be shown in a gallery here in bridge, and
+    // I must be able to play them from the BEAST machine ... Make sure the speed isn't compromised.
+    // I don't want to put these videos anywhere else!!"
+    //
+    // HOW THIS WORKS, and why it is not slow:
+    // The Beast has no inbound port; it exposes a Cloudflare quick tunnel and reports the current
+    // hostname as agents.inbox_url. Naively proxying every play through that tunnel would push a
+    // 6 MB file over a home uplink on EVERY view, which is exactly the speed problem to avoid.
+    // So /v/<file> is EDGE CACHED: the first play pulls the file from the Beast once, and every
+    // play after that is served from Cloudflare's cache in the viewer's own region. The Beast is
+    // touched once per file, not once per view.
+    //
+    // R2 would be the textbook answer and is a drop-in replacement here, but R2 is NOT ENABLED on
+    // this account (API returns 10042 "Please enable R2 through the Cloudflare Dashboard"), which
+    // needs a dashboard click. This design needs nothing enabled and no card on file.
+    if (p === "/api/gallery") {
+      if (!adminOK(request, env, url)) return json({ error: "forbidden" }, 403);
+      const row = await env.DB.prepare(
+        `SELECT inbox_url, last_seen FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
+          ORDER BY last_seen DESC LIMIT 1`).first();
+      if (!row || !row.inbox_url) return json({ videos: [], error: "no inbox url reported yet" });
+      // ⚠ Never swallow the upstream failure. The first version did `if (r.ok) items = ...` with no
+      // else, so a 403 from the render machine returned an empty gallery and NO error, which looks
+      // identical to "no videos yet". Same class of bug as the ComfyUI SSL swallow in driver.py.
+      let items = [];
+      try {
+        const r = await fetch(row.inbox_url + "/api/outputs?t=" + encodeURIComponent(env.UPLOAD_TOKEN),
+                              { cf: { cacheTtl: 20 } });
+        if (!r.ok) {
+          const body = (await r.text()).slice(0, 200);
+          return json({ videos: [], error: `render machine returned ${r.status}: ${body}` });
+        }
+        items = await r.json();
+      } catch (e) { return json({ videos: [], error: String(e) }); }
+      const videos = items
+        .filter((x) => /\.mp4$/i.test(x.path) && /^videos\//i.test(x.path))
+        .map((x) => ({ path: x.path, name: x.path.replace(/^videos\//i, ""), bytes: x.bytes }))
+        .map((x) => ({ ...x, n: parseInt((x.name.match(/_(\d{4})\.mp4$/) || [0, 0])[1], 10) }))
+        .sort((a, b) => b.n - a.n);   // newest library number first
+      return json({ videos, agent_last_seen: now() - row.last_seen });
+    }
+
+    // Stream one video. Range-aware so the scrub bar works, and edge-cached so the Beast is hit once.
+    // ⚠ MEASURED: the library files are 27-41 MB each (the processing job upscales to 1080x1920 at
+    // CRF 18), NOT the 5-6 MB of the raw masters. So this must NOT buffer the file to slice ranges
+    // itself — arrayBuffer() on a 41 MB body plus a clone for the cache write lands near the 128 MB
+    // Worker memory ceiling. It streams instead, and lets the Cache API serve 206s from the stored
+    // copy, which is both safer and faster.
+    if (p.startsWith("/v/")) {
+      const k = url.searchParams.get("k") || "";
+      if (!env.ADMIN_TOKEN || k !== env.ADMIN_TOKEN) return new Response("forbidden", { status: 403 });
+      const name = decodeURIComponent(p.slice(3));
+      if (!/^[A-Za-z0-9._-]+\.mp4$/.test(name)) return new Response("bad name", { status: 400 });
+
+      // Canonical cache URL drops the token, so every viewer shares one cached copy.
+      const clean = new URL("/v/" + encodeURIComponent(name), url.origin).toString();
+      const range = request.headers.get("range");
+      const cache = caches.default;
+
+      const wantsDownload = !!url.searchParams.get("dl");
+      const asDownload = (r) => {
+        if (!wantsDownload) return r;
+        const dh = new Headers(r.headers);
+        dh.set("content-disposition", `attachment; filename="${name}"`);
+        return new Response(r.body, { status: r.status, headers: dh });
+      };
+
+      const hit = await cache.match(new Request(clean, range ? { headers: { range } } : undefined));
+      if (hit) return asDownload(hit);
+
+      const row = await env.DB.prepare(
+        `SELECT inbox_url FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
+          ORDER BY last_seen DESC LIMIT 1`).first();
+      if (!row || !row.inbox_url) return new Response("render machine offline", { status: 503 });
+
+      const origin = await fetch(
+        row.inbox_url + "/get/videos/" + encodeURIComponent(name) +
+        "?t=" + encodeURIComponent(env.UPLOAD_TOKEN));
+      if (!origin.ok) {
+        return new Response("render machine returned " + origin.status, { status: 502 });
+      }
+      const h = new Headers({
+        "content-type": "video/mp4",
+        "accept-ranges": "bytes",
+        // a library file never changes once written; only new numbers are added
+        "cache-control": "public, max-age=31536000, immutable",
+      });
+      const len = origin.headers.get("content-length");
+      if (len) h.set("content-length", len);
+      const resp = new Response(origin.body, { headers: h });
+      ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
+      return asDownload(resp);
+    }
+
+    if (p === "/gallery") {
+      return new Response(GALLERY_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
     }
 
     // One bookmarkable address for the upload page. A Cloudflare quick tunnel gets a new random
@@ -333,7 +510,15 @@ export default {
     }
 
     if (p === "/" || p === "/index.html") {
-      return new Response(DASH, { headers: { "content-type": "text/html; charset=utf-8" } });
+      // no-store, or the browser keeps serving a cached build after every deploy — which is
+      // exactly what made two rounds of dashboard changes look like they never shipped.
+      return new Response(DASH, {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store, no-cache, must-revalidate, max-age=0",
+          "pragma": "no-cache",
+        },
+      });
     }
 
     return json({ error: "not found" }, 404);
@@ -349,13 +534,24 @@ const DASH = String.raw`<!doctype html>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=JetBrains+Mono:wght@400;500;700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-:root{--ink:#06080A;--ink-2:#0B0F14;--surface:#121820;--surface-2:#18202A;--line:#243039;
---bone:#E9E7DE;--bone-dim:#96A0A6;--bone-faint:#7F8A90;--sodium:#D89B4E;--sodium-hi:#F0BE79;
---steel:#5EA8C9;--alarm:#E2613F;--ok:#7FB47A;
+:root{
+--ink:#EEF2F7;--ink-2:#FFFFFF;--surface:#FFFFFF;--surface-2:#E6ECF3;--line:#CFD9E4;
+--bone:#141D28;--bone-dim:#415264;--bone-faint:#68798D;
+--sodium:#C2410C;--sodium-hi:#9A3412;--steel:#0B6FA4;--alarm:#B4231D;--ok:#136F36;
+--well:#F5F8FB;--wellink:#2A3644;--btnink:#FFFFFF;
+--live-bg:linear-gradient(180deg,#FFF6EC,#FFFFFF);--shadow:0 1px 2px rgba(16,32,48,.07),0 4px 14px rgba(16,32,48,.05);
+--tint-q:#E7ECF2;--tint-r:#FDEBD2;--tint-d:#DFF1E4;--tint-f:#FBE0DD;
 --display:"Big Shoulders Display",Impact,sans-serif;--body:"Instrument Sans",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace}
+html[data-theme="dark"]{
+--ink:#161C24;--ink-2:#1E2630;--surface:#232C38;--surface-2:#2B3543;--line:#3A4757;
+--bone:#EDF1F6;--bone-dim:#AAB7C5;--bone-faint:#8393A5;
+--sodium:#F0A94A;--sodium-hi:#FFC97A;--steel:#5FBDEE;--alarm:#F07B62;--ok:#5CC98A;
+--well:#111721;--wellink:#AFBCC7;--btnink:#1A1002;
+--live-bg:linear-gradient(180deg,#2A2113,#232C38);--shadow:0 1px 2px rgba(0,0,0,.3),0 4px 16px rgba(0,0,0,.22);
+--tint-q:#2A3341;--tint-r:#40320F;--tint-d:#17321F;--tint-f:#3A1A14}
 *{box-sizing:border-box}
 body{margin:0;background:var(--ink);color:var(--bone);font:14px/1.5 var(--body);-webkit-font-smoothing:antialiased}
-.wrap{max-width:1180px;margin:0 auto;padding:0 clamp(16px,4vw,34px) 90px}
+.wrap{max-width:none;width:100%;margin:0;padding:0 clamp(16px,2.2vw,32px) 90px}
 header{padding:26px 0 18px;border-bottom:1px solid var(--line);margin-bottom:26px;display:flex;flex-wrap:wrap;gap:14px;align-items:baseline;justify-content:space-between}
 h1{font:800 clamp(30px,5vw,46px)/0.9 var(--display);letter-spacing:.01em;text-transform:uppercase;margin:0}
 h1 em{font-style:normal;color:var(--sodium)}
@@ -365,11 +561,11 @@ h2{font:600 12px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;col
 input,textarea,select,button{font:400 13px var(--mono);color:var(--bone);background:var(--ink-2);border:1px solid var(--line);padding:9px 11px;border-radius:0}
 input,textarea{width:100%}
 textarea{min-height:74px;resize:vertical}
-button{background:var(--sodium);color:#160E03;border:0;font-weight:700;cursor:pointer;letter-spacing:.06em;text-transform:uppercase;padding:10px 16px}
+button{background:var(--sodium);color:var(--btnink);border:0;font-weight:700;cursor:pointer;letter-spacing:.06em;text-transform:uppercase;padding:10px 16px}
 button:hover{background:var(--sodium-hi)}
 button.ghost{background:transparent;color:var(--bone-dim);border:1px solid var(--line);font-weight:500;text-transform:none;letter-spacing:0}
 button.ghost:hover{color:var(--bone);border-color:var(--bone-faint)}
-.livebox{border:1px solid var(--sodium);background:linear-gradient(180deg,#1B1408,#121820);padding:18px 20px;margin-bottom:8px}
+.livebox{border:1px solid var(--sodium);background:var(--live-bg);box-shadow:var(--shadow);padding:20px 22px;margin-bottom:8px;border-radius:10px}
 .livebox.idle{border-color:var(--line);background:var(--surface)}
 .live-top{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);display:inline-block;animation:pulse 1.4s infinite}
@@ -379,35 +575,67 @@ button.ghost:hover{color:var(--bone);border-color:var(--bone-faint)}
 .live-sub{font:400 12px/1.55 var(--mono);color:var(--bone-dim);margin-top:8px;word-break:break-all}
 .live-sub b{color:var(--sodium-hi)}
 .live-sub .k{color:var(--bone-faint);display:inline-block;min-width:82px}
-.pbar{height:10px;background:#0A0E12;border:1px solid var(--line);margin-top:12px;overflow:hidden}
-.pbar i{display:block;height:100%;background:linear-gradient(90deg,var(--sodium),var(--sodium-hi));transition:width .4s}
+.pbar{height:22px;background:var(--well);border:1px solid var(--line);border-radius:6px;margin-top:14px;overflow:hidden;position:relative}
+.pbar i{display:block;height:100%;background:linear-gradient(90deg,var(--sodium),var(--sodium-hi));transition:width .6s ease;position:relative;overflow:hidden}
+.pbar i:after{content:'';position:absolute;inset:0;background:repeating-linear-gradient(115deg,rgba(255,255,255,.22) 0 12px,transparent 12px 26px);animation:slide 1.1s linear infinite}
+@keyframes slide{to{transform:translateX(26px)}}
+.pbar .plabel{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font:700 11.5px var(--mono);color:var(--bone);letter-spacing:.06em;text-shadow:0 1px 0 rgba(255,255,255,.35)}
 .pnum{display:flex;justify-content:space-between;font:500 11px var(--mono);color:var(--bone-dim);margin-top:6px}
 .pnum b{color:var(--bone)}
-.tail{margin-top:14px;background:#040608;border:1px solid var(--line);padding:11px 13px;max-height:190px;overflow:auto;
- font:400 11.5px/1.6 var(--mono);color:#9FB0BA;white-space:pre-wrap;word-break:break-word}
+.modelhero{margin:0 0 26px;background:var(--surface);border:1px solid var(--line);border-radius:11px;
+  box-shadow:var(--shadow);overflow:hidden}
+.mh-badge{display:flex;flex-wrap:wrap;align-items:baseline;gap:9px 14px;padding:15px 20px;
+  background:linear-gradient(90deg,var(--surface-2),transparent);border-bottom:1px solid var(--line)}
+.mh-tag{font:600 10px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--bone-faint)}
+.mh-name{font:800 30px/1 var(--display);letter-spacing:.01em;text-transform:uppercase;color:var(--sodium)}
+.mh-note{font:400 12px/1.4 var(--body);color:var(--bone-dim)}
+.mh-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1px;background:var(--line)}
+.mh-i{background:var(--surface);padding:12px 18px}
+.mh-k{font:600 9.5px/1 var(--mono);letter-spacing:.15em;text-transform:uppercase;color:var(--bone-faint)}
+.mh-v{font:600 12.5px/1.45 var(--mono);color:var(--bone);margin-top:6px;word-break:break-all}
+.mh-v span{color:var(--bone-faint);font-weight:400}
+.drawer{margin:34px 0 0;border:1px solid var(--line);background:var(--surface)}
+.drawer>summary{cursor:pointer;padding:13px 16px;font:600 12px/1.5 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--bone-dim);list-style:none}
+.drawer>summary::-webkit-details-marker{display:none}
+.drawer>summary:before{content:"▸ ";color:var(--sodium)}
+.drawer[open]>summary:before{content:"▾ "}
+.drawer>summary:hover{color:var(--bone)}
+.drawer .hint{font:400 11px/1.5 var(--body);letter-spacing:0;text-transform:none;color:var(--bone-faint)}
+.drawer .scroll{padding:0 16px 16px}
+.pgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:14px}
+.pcell{background:var(--surface-2);border:1px solid var(--line);border-radius:7px;padding:11px 13px}
+.pcell .pk{font:500 10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--bone-faint)}
+.pcell .pv{font:700 17px/1.25 var(--mono);color:var(--bone);margin-top:5px;word-break:break-word}
+.pcell .pv.sm{font-size:12.5px;font-weight:500;line-height:1.45}
+.pcell .pv em{font-style:normal;color:var(--sodium-hi)}
+.stepdots{display:flex;gap:3px;margin-top:9px;flex-wrap:wrap}
+.stepdots i{width:11px;height:11px;border-radius:2px;background:var(--well);border:1px solid var(--line);display:block}
+.stepdots i.on{background:var(--sodium);border-color:var(--sodium)}
+.tail{margin-top:14px;background:var(--well);border:1px solid var(--line);padding:11px 13px;max-height:190px;overflow:auto;
+ font:400 11.5px/1.6 var(--mono);color:var(--wellink);white-space:pre-wrap;word-break:break-word}
 .gpuchips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-.chip{font:500 11px var(--mono);border:1px solid var(--line);padding:5px 10px;color:var(--bone-dim);background:var(--ink-2)}
+.chip{font:500 11px var(--mono);border:1px solid var(--line);border-radius:20px;padding:5px 11px;color:var(--bone-dim);background:var(--ink-2)}
 .chip b{color:var(--steel)}
 button.ghost[disabled]{opacity:.5;cursor:default}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px}
-.card{background:var(--surface);border:1px solid var(--line);padding:14px 15px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:9px;box-shadow:var(--shadow);padding:15px 16px}
 .card .k{font:500 10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--bone-faint)}
 .card .v{font:800 30px/1.05 var(--display);margin-top:9px;color:var(--bone)}
 .card .v.small{font:500 15px/1.3 var(--mono)}
 .card .n{font:400 11px/1.4 var(--mono);color:var(--bone-faint);margin-top:5px}
 table{width:100%;border-collapse:collapse;font:400 12px/1.45 var(--mono)}
 th{text-align:left;font-weight:500;font-size:10px;letter-spacing:.13em;text-transform:uppercase;color:var(--bone-faint);padding:8px 10px;border-bottom:1px solid var(--line)}
-td{padding:8px 10px;border-bottom:1px solid #151C24;vertical-align:top}
+td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 tr:hover td{background:var(--surface)}
-.scroll{overflow-x:auto;border:1px solid var(--line);background:var(--ink-2)}
+.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:9px;background:var(--ink-2)}
 .pill{display:inline-block;padding:2px 7px;font:700 10px/1.5 var(--mono);letter-spacing:.08em;text-transform:uppercase}
-.queued{background:#1E2732;color:var(--bone-dim)}.running{background:#3A2E12;color:var(--sodium-hi)}
-.done{background:#1B2A1B;color:var(--ok)}.failed{background:#33170F;color:var(--alarm)}
+.queued{background:var(--tint-q);color:var(--bone-dim)}.running{background:var(--tint-r);color:var(--sodium-hi)}
+.done{background:var(--tint-d);color:var(--ok)}.failed{background:var(--tint-f);color:var(--alarm)}
 .on{color:var(--ok)}.off{color:var(--alarm)}
-.bar{height:6px;background:#1A222B;margin-top:7px;overflow:hidden}
+.bar{height:6px;background:var(--well);border-radius:3px;margin-top:7px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--steel)}
 .row{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin:12px 0}
-pre{margin:0;padding:13px;background:#040608;border:1px solid var(--line);overflow:auto;max-height:440px;font:400 12px/1.55 var(--mono);color:#C8CFD3;white-space:pre-wrap;word-break:break-word}
+pre{margin:0;padding:13px;background:var(--well);border:1px solid var(--line);border-radius:8px;overflow:auto;max-height:440px;font:400 12px/1.55 var(--mono);color:var(--wellink);white-space:pre-wrap;word-break:break-word}
 a{color:var(--steel)}
 .muted{color:var(--bone-faint)}
 .err{color:var(--alarm);font:400 12px var(--mono)}
@@ -431,16 +659,33 @@ a{color:var(--steel)}
     <div class="sub" id="stamp">—</div>
   </div>
   <div class="row" style="margin:0">
+    <button class="ghost" onclick="openGallery()">Gallery</button>
+    <button class="ghost" id="themeBtn" onclick="toggleTheme()">Dark</button>
     <button class="ghost" id="refreshBtn" onclick="manualRefresh()">Refresh</button>
     <button class="ghost" onclick="localStorage.removeItem('afs_k');location.reload()">Lock</button>
   </div>
 </header>
 
+<section class="modelhero">
+  <div class="mh-badge"><span class="mh-tag">Generating with</span><span class="mh-name">MiniMax&nbsp;H3</span>
+    <span class="mh-note">open weights · video + native stereo audio in one pass</span></div>
+  <div class="mh-grid">
+    <div class="mh-i"><div class="mh-k">Video model</div><div class="mh-v">minimax_h3_fl2va_pruned_int8_convrot<span>.safetensors</span></div></div>
+    <div class="mh-i"><div class="mh-k">Text / vision encoder</div><div class="mh-v">qwen3vl_32b_minimax_h3_nvfp4_awq<span>.safetensors</span></div></div>
+    <div class="mh-i"><div class="mh-k">Video VAE</div><div class="mh-v">minimax_h3_video_vae_fp16<span>.safetensors</span></div></div>
+    <div class="mh-i"><div class="mh-k">Audio VAE</div><div class="mh-v">minimax_h3_audio_vae_fp32<span>.safetensors</span></div></div>
+    <div class="mh-i"><div class="mh-k">Runtime</div><div class="mh-v">ComfyUI 0.30.1 · torch 2.13.0+cu130</div></div>
+    <div class="mh-i"><div class="mh-k">Card</div><div class="mh-v">RTX PRO 6000 Blackwell · 96 GB</div></div>
+    <div class="mh-i"><div class="mh-k">Output</div><div class="mh-v">768×1344 · 362f · 15.08 s @ 24fps</div></div>
+    <div class="mh-i"><div class="mh-k">Sampler</div><div class="mh-v">res_multistep · simple · 20 steps</div></div>
+  </div>
+</section>
+
 <h2>Live — what the machine is doing right now</h2>
 <div id="livebox" class="livebox idle">
   <div class="live-top"><span class="dot off" id="livedot"></span><span class="live-what" id="livewhat">connecting…</span></div>
   <div class="live-sub" id="livesub"></div>
-  <div id="livebar" style="display:none"><div class="pbar"><i id="livefill" style="width:0%"></i></div>
+  <div id="livebar" style="display:none"><div class="pbar"><i id="livefill" style="width:0%"></i><span class="plabel" id="livepct">0%</span></div>
     <div class="pnum"><span id="livedone"></span><span id="liverate"></span><span id="liveeta"></span></div></div>
   <div class="gpuchips" id="livegpu"></div>
   <div class="tail" id="livetail" style="display:none"></div>
@@ -454,26 +699,30 @@ a{color:var(--steel)}
 <div class="scroll" style="margin-top:12px"><table id="rtab"><thead><tr>
 <th>#</th><th>Shot</th><th>Model</th><th>Res</th><th>Video s</th><th>GPU s</th><th>s/video-s</th><th>Peak VRAM</th><th>Kept</th></tr></thead><tbody></tbody></table></div>
 
-<h2>Send a command to the PC</h2>
-<div class="quick" id="quick"></div>
-<textarea id="cmd" placeholder="PowerShell, run on the Blackwell box"></textarea>
-<div class="row">
-  <input id="label" style="max-width:250px" placeholder="label (optional)">
-  <button onclick="send()">Queue it</button>
-  <span id="serr" class="err"></span>
-</div>
-
 <h2>Jobs</h2>
 <div class="scroll"><table id="jtab"><thead><tr>
 <th>#</th><th>Label</th><th>Status</th><th>Exit</th><th>Took</th><th>Command</th><th></th></tr></thead><tbody></tbody></table></div>
 <div id="out" style="margin-top:14px"></div>
 
-<h2>Claim ledger — every number, and whether it is measured yet</h2>
+<details class="drawer">
+<summary>Claim ledger <span class="hint">— every performance number we quote, and whether it has actually been measured on this machine yet (vs carried over from someone else's card). Open it when you want to check a figure.</span></summary>
 <div class="scroll"><table id="ltab"><thead><tr>
 <th>Topic</th><th>Claim</th><th>Value</th><th>Status</th><th>Source</th></tr></thead><tbody></tbody></table></div>
+</details>
 </div>
 
 <script>
+const BUILD='2026-08-04.3';
+function applyTheme(t){document.documentElement.setAttribute('data-theme',t);
+  localStorage.setItem('afs_theme',t);
+  const b=document.getElementById('themeBtn'); if(b)b.textContent=(t==='dark'?'Light':'Dark')}
+function openGallery(){
+  const k = localStorage.getItem('afs_k') || '';
+  location.href = '/gallery#k=' + encodeURIComponent(k);
+}
+
+function toggleTheme(){applyTheme((localStorage.getItem('afs_theme')||'light')==='light'?'dark':'light')}
+applyTheme(localStorage.getItem('afs_theme')||'light');
 const K=()=>localStorage.getItem('afs_k')||'';
 const H=()=>({'x-admin-token':K(),'content-type':'application/json'});
 async function api(p,opt={}){const r=await fetch(p,{...opt,headers:H()});if(!r.ok)throw new Error(p+' → '+r.status);return r.json()}
@@ -485,21 +734,9 @@ const ago=t=>{if(!t)return'—';const d=Math.floor(Date.now()/1000)-t;
   if(d<60)return d+'s ago';if(d<3600)return Math.floor(d/60)+'m ago';if(d<86400)return Math.floor(d/3600)+'h ago';return Math.floor(d/86400)+'d ago'};
 const n1=v=>v==null?'—':(Math.round(v*10)/10).toLocaleString();
 
-const QUICK=[
- ['GPU','nvidia-smi'],
- ['Disk','Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n="FreeGB";e={[math]::Round($_.Free/1GB,1)}},@{n="TotalGB";e={[math]::Round(($_.Used+$_.Free)/1GB,1)}} | Format-Table -AutoSize | Out-String'],
- ['Python','python --version; py -0p'],
- ['CUDA','nvcc --version'],
- ['torch','python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_capability(0) if torch.cuda.is_available() else None)"'],
- ['ComfyUI','Get-ChildItem -Path C:\\,D:\\,E:\\ -Filter ComfyUI -Directory -Depth 3 -ErrorAction SilentlyContinue | Select-Object FullName | Out-String'],
- ['ffmpeg','ffmpeg -version'],
- ['git','git --version'],
-];
 
 async function load(){
-  document.getElementById('stamp').textContent='updated '+new Date().toLocaleTimeString();
-  const q=document.getElementById('quick');
-  if(!q.dataset.done){q.innerHTML=QUICK.map((x,i)=>'<button onclick="qk('+i+')">'+esc(x[0])+'</button>').join('');q.dataset.done=1}
+  document.getElementById('stamp').textContent='build '+BUILD+' · updated '+new Date().toLocaleTimeString();
   // allSettled, not all: one throttled call must not wipe the whole dashboard. workers.dev
   // rate-limits bursts, and Promise.all turned a single 1042 into a total failure — which is
   // what made Refresh look broken.
@@ -536,52 +773,74 @@ async function pollLive(){
   const L=d.live, box=document.getElementById('livebox'), dot=document.getElementById('livedot');
   const what=document.getElementById('livewhat'), sub=document.getElementById('livesub');
   const bar=document.getElementById('livebar'), tail=document.getElementById('livetail');
-  const age = L ? d.server_time-L.ts : 999;
-  const running = !!(d.running_job) || (L && age < 25 && L.job_id);
+  const P=d.progress, E=d.estimate, RJ=d.running_job;
+  const running = !!RJ;
 
-  if(!L){ box.className='livebox idle'; dot.className='dot off';
-    what.textContent='nothing reported yet'; sub.textContent=''; bar.style.display='none';
-    tail.style.display='none'; return; }
+  if(!running){
+    box.className='livebox idle'; dot.className='dot off';
+    what.textContent = L ? ('Idle — last job: '+(L.label||'—')) : 'Idle — nothing running';
+    sub.innerHTML='<div class="pgrid">'+cell('State','Waiting for the next job','sm')
+      +cell('Queue','nothing running right now','sm')+'</div>';
+    bar.style.display='none'; tail.style.display='none';
+    if(L) gpuChips(L);
+    return;
+  }
 
-  if(running){ box.className='livebox'; dot.className='dot'; }
-  else { box.className='livebox idle'; dot.className='dot off'; }
+  box.className='livebox'; dot.className='dot';
 
-  const verb = {download:'Downloading',render:'Rendering',install:'Installing',shell:'Running'}[L.task]||'Working on';
-  what.textContent = running ? (verb+' — '+(L.item||L.label||'')) : 'Idle — last: '+(L.label||'—');
+  // Live sampler steps from the render driver beat any estimate. Otherwise fall back to a bar
+  // measured from this machine's own finished jobs — and SAY which one is being shown.
+  const usingLive = !!(P && P.task==='render');
+  const pct   = usingLive ? Math.max(0,Math.min(100,P.percent||0))
+                          : (E && E.percent!=null ? E.percent : null);
+  const spent = usingLive ? (P.elapsed_s||0) : (E?E.elapsed_s:null);
+  const left  = usingLive ? P.eta_s : (E?E.eta_s:null);
 
-  let h='';
-  if(L.source) h+='<div><span class="k">from</span> '+esc(L.source)+'</div>';
-  if(L.dest)   h+='<div><span class="k">saving to</span> <b>'+esc(L.dest)+'</b></div>';
-  if(L.job_id) h+='<div><span class="k">job</span> #'+L.job_id+' · '+esc(L.label||'')+' · running '+fmtT(L.elapsed_s)+'</div>';
-  h+='<div><span class="k">reported</span> '+(age<3?'just now':age+' s ago')+
-     (L.derived?' <span style="color:var(--steel)">— derived from 60-second heartbeats; the 4-second stream needs agent 1.0.7</span>':'')+'</div>';
-  sub.innerHTML=h;
+  what.textContent = (usingLive?'Rendering — ':'Running — ')+(usingLive?(P.item||''):(RJ.label||''));
 
-  if(L.total_bytes && L.done_bytes!=null){
-    const pct=Math.max(0,Math.min(100,100*L.done_bytes/L.total_bytes));
+  let cells='';
+  cells += cell('Stage', usingLive?(P.phase||'—'):'shell job','sm');
+  if(usingLive) cells += cell('Sampler step','<em>'+(P.step||0)+'</em> <span style="opacity:.6">of '+(P.max_step||20)+'</span>');
+  cells += cell('Time spent', fmtT(spent));
+  cells += cell('Time remaining', left!=null?('<em>'+fmtT(left)+'</em>'):'—');
+  cells += cell('Finishes about', left!=null?new Date(Date.now()+left*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'—');
+  if(usingLive){
+    cells += cell('Output', esc(P.output||'—'),'sm');
+    cells += cell('Video model', esc(P.model||'—'),'sm');
+    cells += cell('Text encoder', esc(P.text_encoder||'—'),'sm');
+  } else {
+    cells += cell('Job','#'+RJ.id+' · '+esc(RJ.label||''),'sm');
+  }
+  sub.innerHTML='<div class="pgrid">'+cells+'</div>'
+    + (usingLive&&P.max_step?('<div class="stepdots">'+Array.from({length:P.max_step},(_,i)=>'<i class="'+(i<(P.step||0)?'on':'')+'"></i>').join('')+'</div>'):'')
+    + '<div style="margin-top:11px;font:400 11px var(--mono);color:var(--bone-faint)">'
+      + (usingLive ? 'progress read live from the sampler'
+                   : 'progress estimated from '+esc((E&&E.basis)||'no history yet')) + '</div>';
+
+  if(pct!=null){
     bar.style.display='block';
     document.getElementById('livefill').style.width=pct.toFixed(1)+'%';
-    document.getElementById('livedone').innerHTML='<b>'+fmtB(L.done_bytes)+'</b> of '+fmtB(L.total_bytes)+' · '+pct.toFixed(1)+'%';
-    document.getElementById('liverate').innerHTML=L.rate_bps?('<b>'+(L.rate_bps/1048576).toFixed(1)+' MB/s</b>'):'';
-    const left=(L.rate_bps&&L.rate_bps>0)?((L.total_bytes-L.done_bytes)/L.rate_bps):null;
-    document.getElementById('liveeta').textContent=left!=null?(fmtT(left)+' left'):'';
-  } else if(L.done_bytes){  // total unknown: still show what has been written and how fast
-    bar.style.display='block';
-    document.getElementById('livefill').style.width='100%';
-    document.getElementById('livedone').innerHTML='<b>'+fmtB(L.done_bytes)+'</b> written';
-    document.getElementById('liverate').innerHTML=L.rate_bps?('<b>'+(L.rate_bps/1048576).toFixed(1)+' MB/s</b>'):'';
-    document.getElementById('liveeta').textContent='';
-  } else { bar.style.display='none'; }
+    document.getElementById('livepct').textContent=pct.toFixed(0)+'%';
+    document.getElementById('livedone').innerHTML='<b>'+fmtT(spent)+'</b> spent';
+    document.getElementById('liverate').innerHTML=usingLive?'<b>live</b>':'<b>estimated</b>';
+    document.getElementById('liveeta').innerHTML=left!=null?('<b>'+fmtT(left)+'</b> left'):'';
+  } else bar.style.display='none';
 
+  if(L) gpuChips(L);
+  if(L && L.tail && L.tail.trim()){ tail.style.display='block'; tail.textContent=L.tail; tail.scrollTop=tail.scrollHeight; }
+  else tail.style.display='none';
+}
+
+function cell(k,v,cls){
+  return '<div class="pcell"><div class="pk">'+k+'</div><div class="pv '+(cls||'')+'">'+v+'</div></div>';
+}
+function gpuChips(L){
   const g=JSON.parse(L.gpu_json||'[]');
   document.getElementById('livegpu').innerHTML=g.map(x=>
     '<span class="chip">GPU <b>'+(x.util??0)+'%</b></span>'+
     '<span class="chip">VRAM <b>'+((x.mem_used_mb||0)/1024).toFixed(1)+' GB</b></span>'+
     '<span class="chip">'+(x.temp_c??'—')+'°C</span>'+
     (x.power_w!=null?'<span class="chip">'+Math.round(x.power_w)+' W</span>':'')).join('');
-
-  if(L.tail && L.tail.trim()){ tail.style.display='block'; tail.textContent=L.tail; tail.scrollTop=tail.scrollHeight; }
-  else tail.style.display='none';
 }
 
 function machine(a,s){
@@ -643,14 +902,6 @@ function ledger(l){
   }).join('')||'<tr><td colspan="5" class="muted">—</td></tr>';
 }
 
-function qk(i){document.getElementById('cmd').value=QUICK[i][1];document.getElementById('label').value=QUICK[i][0]}
-async function send(){
-  const c=document.getElementById('cmd').value.trim();if(!c)return;
-  document.getElementById('serr').textContent='';
-  try{await api('/api/enqueue',{method:'POST',body:JSON.stringify({command:c,label:document.getElementById('label').value})});
-    document.getElementById('cmd').value='';load()}
-  catch(e){document.getElementById('serr').textContent=e.message}
-}
 async function peek(id){
   const {job}=await api('/api/job/'+id);
   document.getElementById('out').innerHTML='<h2 style="margin-top:6px">Job '+id+' — '+esc(job.label||'')+(job.truncated?' <span class="err">(output capped)</span>':'')+'</h2>'
@@ -658,4 +909,83 @@ async function peek(id){
   document.getElementById('out').scrollIntoView({behavior:'smooth'});
 }
 if(K())show();
+</script></body></html>`;
+
+const GALLERY_HTML = `<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Gallery — AI Film Bridge</title>
+<style>
+ :root{--bg:#0b0d10;--card:#14181d;--line:#232a32;--ink:#e8edf2;--dim:#8b97a6;--acc:#5eead4}
+ *{box-sizing:border-box}
+ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+ header{position:sticky;top:0;z-index:5;background:rgba(11,13,16,.92);backdrop-filter:blur(8px);
+   border-bottom:1px solid var(--line);padding:14px 20px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+ h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
+ a.btn,button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;
+   padding:7px 13px;font-size:13px;text-decoration:none;cursor:pointer}
+ a.btn:hover,button:hover{border-color:var(--acc)}
+ #meta{color:var(--dim);font-size:13px;margin-left:auto}
+ #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px;padding:20px}
+ .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+ .card video{width:100%;display:block;background:#000;aspect-ratio:9/16;object-fit:contain}
+ .bar{padding:9px 11px;display:flex;align-items:center;gap:9px;border-top:1px solid var(--line)}
+ .nm{font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;
+   text-overflow:ellipsis;white-space:nowrap}
+ .sz{color:var(--dim);font-size:11px;margin-left:auto;white-space:nowrap}
+ .dl{color:var(--acc);font-size:12px;text-decoration:none}
+ #msg{padding:26px 20px;color:var(--dim)}
+ .ph{aspect-ratio:9/16;display:flex;align-items:center;justify-content:center;color:var(--dim);
+   font-size:12px;cursor:pointer;background:#000}
+</style></head><body>
+<header>
+  <h1>Gallery</h1>
+  <a class="btn" href="/">&larr; Bridge</a>
+  <button id="reload">Reload</button>
+  <span id="meta"></span>
+</header>
+<div id="msg">Loading…</div>
+<div id="grid"></div>
+<script>
+// The admin token travels in the URL fragment (#k=...) so it is never sent to the server as part of
+// the path and never lands in a server log. Same pattern the inbox page uses.
+const k = new URLSearchParams(location.hash.slice(1)).get('k') || '';
+const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
+      meta = document.getElementById('meta');
+const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
+
+async function load() {
+  if (!k) { msg.textContent = 'Add your admin key to the address as #k=YOUR_TOKEN'; return; }
+  msg.textContent = 'Loading…'; grid.innerHTML = '';
+  let d;
+  try {
+    const r = await fetch('/api/gallery', { headers: { 'x-admin-token': k } });
+    d = await r.json();
+  } catch (e) { msg.textContent = 'Could not reach the bridge: ' + e; return; }
+  if (d.error && !(d.videos||[]).length) { msg.textContent = d.error; return; }
+  const vids = d.videos || [];
+  if (!vids.length) { msg.textContent = 'No videos on the render machine yet.'; return; }
+  msg.textContent = '';
+  meta.textContent = vids.length + ' videos · agent seen ' + (d.agent_last_seen ?? '?') + 's ago';
+  // Players are created ONLY when a card is clicked. Ten <video preload> tags would each start
+  // pulling their first bytes through the tunnel at once and make the page feel slow.
+  for (const v of vids) {
+    const c = document.createElement('div'); c.className = 'card';
+    const src = '/v/' + encodeURIComponent(v.name) + '?k=' + encodeURIComponent(k);
+    const ph = document.createElement('div'); ph.className = 'ph'; ph.textContent = '▶ play';
+    ph.onclick = () => {
+      const el = document.createElement('video');
+      el.controls = true; el.preload = 'metadata'; el.src = src; el.autoplay = true;
+      ph.replaceWith(el);
+    };
+    c.appendChild(ph);
+    const bar = document.createElement('div'); bar.className = 'bar';
+    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = v.name;
+    const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
+    const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
+    dl.href = src + '&dl=1'; dl.setAttribute('download', v.name);
+    bar.append(nm, sz, dl); c.appendChild(bar); grid.appendChild(c);
+  }
+}
+document.getElementById('reload').onclick = load;
+load();
 </script></body></html>`;

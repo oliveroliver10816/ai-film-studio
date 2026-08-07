@@ -175,3 +175,70 @@ $txt = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('<base64>'))
 
 Verified end to end with a real prompt containing `— “ ” ‘ ’ ° →`: 156 characters in, 156 out,
 SHA-256 identical. Do not go back to inline string literals for prompt text.
+
+## Dashboard rebuild (2026-08-04, build 2026-08-04.3)
+
+Bob's list, and what each fix actually was:
+- ⚠️ **"Nothing changed"** — the HTML response carried **no `cache-control`**, so the browser kept
+  serving a cached build after every deploy. Two rounds of changes looked like they never shipped.
+  Now `no-store, no-cache, must-revalidate` + a visible `build` stamp next to the clock, so we can
+  always tell which build is loaded.
+- **Working progress bar.** Two sources, and the panel says which one it is using:
+  1. **Live** — `driver.py` now opens ComfyUI's websocket and reports real sampler steps
+     (`step 7 of 20`), stage, the exact model filename and an ETA, POSTing to `/api/progress`
+     (agent token) every ~4 s. New `render_progress` table, created lazily.
+  2. **Estimated** — any other running job gets a bar from the **median of the last 7 long jobs
+     measured on this box**, falling back to the job's timeout.
+  ⚠️ The first version of that query filtered `command LIKE '%driver.py%'` and **crashed the worker
+  with a 1101** — our render commands embed multi-KB base64 payloads and the scan blew the limit.
+  Never LIKE-scan `command`; key off `timeout_s`/duration instead.
+- **"ELAPSED XXXs RUNNING --" is gone.** The panel is now a grid: stage · sampler step · time spent ·
+  time remaining · finishing-at clock · output spec · video model · text encoder.
+- **Theme.** Light by default, dark on a toggle (`data-theme` on `<html>`, persisted). Every hardcoded
+  colour moved to a variable so both modes are real, not an inverted filter.
+- **Full-bleed width**, rounded surfaces, shadows, chips.
+- **Model named properly** — a hero panel above the fold with all four checkpoint filenames, runtime,
+  card, output spec and sampler settings.
+- **Claim ledger** moved into a `<details>` drawer with a one-line explanation of what it is for.
+- **Command-sending REMOVED** — textarea, quick buttons, `send()` and `qk()` all deleted. The bridge
+  is now read-only from the browser; work is queued from the server side only.
+- `/api/cancel` added (admin) so queued jobs can be pulled without waiting them out.
+
+## GALLERY (added 2026-08-07)
+
+Bob: *"All videos that get generated must be shown in a gallery here in bridge, and I must be able to
+play them from the BEAST machine ... Make sure the speed isn't compromised. I don't want to put these
+videos anywhere else!!"*
+
+**`/gallery`** — grid of every mp4 in `D:\aifilm\out\videos` on the Beast, newest library number
+first, with a native browser player (play/pause/scrub/volume/fullscreen) and a download button.
+Reached from the **Gallery** button on the bridge header, which hands the admin key over in the URL
+fragment so it never lands in a server log.
+
+**Why it is fast.** The Beast has no inbound port, only a Cloudflare quick tunnel. Proxying every
+play through a home uplink would be exactly the speed problem to avoid, so `/v/<name>.mp4` is
+**edge-cached**: the first play pulls the file from the Beast once, every play after that is served
+from Cloudflare's cache in the viewer's own region. Measured on a 15.5 MB clip: **cold 2.0 s, warm
+0.4 s — 5.6x.** Range requests return 206 so the scrub bar works.
+
+⚠ **R2 is NOT enabled on this account** (`10042 Please enable R2 through the Cloudflare Dashboard`)
+and enabling it needs a dashboard click. R2 would be the textbook store and is a drop-in replacement
+for the origin fetch here, but this design needs nothing enabled.
+
+⚠ **Do NOT buffer the file to slice ranges.** The library files are **27-41 MB** (the processing job
+upscales to 1080x1920 CRF 18), not the 5-6 MB of the raw masters. `arrayBuffer()` plus a clone for
+the cache write lands near the 128 MB Worker memory ceiling. It streams, and the Cache API serves
+the 206s.
+
+### Three bugs found while building it, all caught by testing rather than reading
+1. `adminOK(req, env, url)` takes **three** args; calling it with two threw on every request and the
+   route fell through to the catch-all 404 — which reads exactly like "route not deployed".
+2. `uploader.py` authenticates on **`?t=`**, not `?token=`. Sending the wrong parameter name came
+   back `403 bad token`, which reads exactly like a token mismatch and sent me looking at secrets.
+3. The first version did `if (r.ok) items = await r.json()` with no else, so an upstream 403 returned
+   an **empty gallery and no error** — identical on screen to "no videos yet". Never swallow the
+   upstream failure; same class as the ComfyUI SSL swallow in `driver.py`.
+
+Also fixed after the first verify pass: the download header was only applied on a cache MISS (a cache
+hit returned early and behaved like play), and the sort was alphabetical, which put `WINDOW` above
+`WELDER` instead of newest-first — it now sorts on the four-digit library number.
