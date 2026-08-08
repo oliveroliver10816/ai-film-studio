@@ -1253,173 +1253,184 @@ if(K())show();
 
 const GALLERY_HTML = `<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow"><title>Gallery — AI Film Bridge</title>
+<meta name="robots" content="noindex,nofollow"><title>Videos — AI Film Bridge</title>
 <style>
- :root{--bg:#0b0d10;--card:#14181d;--line:#232a32;--ink:#e8edf2;--dim:#8b97a6;--acc:#5eead4}
+ :root{--bg:#0b0d10;--card:#14181d;--card2:#171c22;--line:#232a32;--ink:#e8edf2;--dim:#8b97a6;
+       --acc:#5eead4;--sel:#1b3a3a}
  *{box-sizing:border-box}
- body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
- header{position:sticky;top:0;z-index:5;background:rgba(11,13,16,.92);backdrop-filter:blur(8px);
-   border-bottom:1px solid var(--line);padding:14px 20px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
- h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
- a.btn,button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;
-   padding:7px 13px;font-size:13px;text-decoration:none;cursor:pointer}
- a.btn:hover,button:hover{border-color:var(--acc)}
- #meta{color:var(--dim);font-size:13px;margin-left:auto}
- #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px;padding:20px}
- .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
- .card video{width:100%;display:block;background:#000;aspect-ratio:9/16;object-fit:contain}
- .bar{padding:9px 11px;display:flex;align-items:center;gap:9px;border-top:1px solid var(--line)}
- .nm{font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;
-   text-overflow:ellipsis;white-space:nowrap}
- .sz{color:var(--dim);font-size:11px;margin-left:auto;white-space:nowrap}
- .dl{color:var(--acc);font-size:12px;text-decoration:none}
- #msg{padding:26px 20px;color:var(--dim)}
- .ph{aspect-ratio:9/16;display:flex;align-items:center;justify-content:center;color:var(--dim);
-   font-size:12px;cursor:pointer;background:#000;position:relative;overflow:hidden}
- .ph img{width:100%;height:100%;object-fit:cover;display:block}
- .ph .cue{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
-   font-size:34px;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.75);opacity:.85;pointer-events:none}
- .ph:hover .cue{opacity:1}
- /* three views, kept deliberately simple: icons / list / details */
- .view-list #grid,.view-det #grid{display:block;padding:12px 20px}
- .view-list .card,.view-det .card{display:flex;align-items:center;gap:12px;margin:0 0 8px;
-   border-radius:8px;padding:6px 10px}
- .view-list .ph,.view-det .ph{width:64px;height:64px;aspect-ratio:auto;flex:0 0 64px;border-radius:6px}
- .view-list .card img,.view-det .card img{width:64px;height:64px;aspect-ratio:auto}
- .view-list .cue,.view-det .cue{font-size:16px}
- .view-list .bar,.view-det .bar{border:0;padding:0;flex:1}
- .view-det .meta2{color:var(--dim);font-size:11.5px;margin-left:12px;white-space:nowrap}
- .view-icons .meta2{display:none}
- .view-list .meta2{display:none}
- .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
- .seg button{border:0;border-radius:0;padding:7px 11px;background:var(--card)}
+ body{margin:0;background:var(--bg);color:var(--ink);
+      font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+ header{position:sticky;top:0;z-index:20;background:rgba(11,13,16,.94);backdrop-filter:blur(10px);
+   border-bottom:1px solid var(--line);padding:11px 18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+ h1{font-size:16px;margin:0 14px 0 0;font-weight:650;letter-spacing:-.01em}
+ a.btn,button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:7px;
+   padding:6px 12px;font-size:13px;text-decoration:none;cursor:pointer;font-family:inherit}
+ a.btn:hover,button:hover:not(:disabled){border-color:var(--acc)}
+ button:disabled{opacity:.45;cursor:default}
+ #meta{color:var(--dim);font-size:12.5px;margin-left:auto}
+ #msg{padding:30px 20px;color:var(--dim)}
+ .seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+ .seg button{border:0;border-radius:0;padding:6px 11px;background:transparent;color:var(--dim)}
  .seg button.on{background:var(--acc);color:#06231f;font-weight:650}
- .ts{color:var(--dim);font-size:11px}
- .pick{position:absolute;top:8px;left:8px;z-index:2;width:22px;height:22px;cursor:pointer;
-   accent-color:var(--acc)}
- .card.sel{outline:2px solid var(--acc);outline-offset:-2px}
+ .seg button+button{border-left:1px solid var(--line)}
+ .card{background:var(--card);border:1px solid var(--line);position:relative;cursor:pointer}
+ .card:hover{border-color:#31424e}
+ .card.sel{background:var(--sel);border-color:var(--acc)}
+ .thumb{position:relative;background:#05070a;overflow:hidden;flex:none}
+ .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+ .cue{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+   color:#fff;text-shadow:0 2px 12px rgba(0,0,0,.8);pointer-events:none;opacity:.9}
+ .pick{position:absolute;top:6px;left:6px;z-index:3;width:17px;height:17px;accent-color:var(--acc);
+   cursor:pointer;opacity:0;transition:opacity .12s}
+ .card:hover .pick,.card.sel .pick,body.anysel .pick{opacity:1}
+ .name{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+   font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+ .dl{color:var(--acc);font-size:12px;text-decoration:none;white-space:nowrap}
+ .dl:hover{text-decoration:underline}
+ body.v-icons #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
+   gap:14px;padding:18px}
+ body.v-icons .card{border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+ body.v-icons .thumb{width:100%;aspect-ratio:9/16}
+ body.v-icons .cue{font-size:34px}
+ body.v-icons .info{padding:9px 11px 10px;border-top:1px solid var(--line);min-width:0}
+ body.v-icons .name{display:block;margin-bottom:3px}
+ body.v-icons .sub{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:11px}
+ body.v-icons .sub .dl{margin-left:auto}
+ body.v-icons .col-date{display:none}
+ body.v-icons #head{display:none}
+ body.v-list #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));
+   gap:2px;padding:14px 18px}
+ body.v-list .card{border-radius:6px;display:flex;align-items:center;gap:9px;padding:4px 8px;
+   border-color:transparent}
+ body.v-list .card:hover{border-color:var(--line);background:var(--card2)}
+ body.v-list .thumb{width:30px;height:30px;border-radius:4px}
+ body.v-list .cue{font-size:12px}
+ body.v-list .pick{position:static;opacity:1;flex:none}
+ body.v-list .info{min-width:0;flex:1}
+ body.v-list .sub{display:none}
+ body.v-list #head{display:none}
+ body.v-det #head{display:grid;position:sticky;top:52px;z-index:10;background:var(--bg);
+   grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;align-items:center;
+   padding:9px 26px;color:var(--dim);font-size:11px;font-weight:600;letter-spacing:.04em;
+   text-transform:uppercase;border-bottom:1px solid var(--line)}
+ body.v-det #grid{display:block;padding:0 18px 24px}
+ body.v-det .card{display:grid;grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;
+   align-items:center;padding:5px 8px;border:0;border-bottom:1px solid #1a2027;background:transparent}
+ body.v-det .card:hover{background:var(--card2)}
+ body.v-det .card.sel{background:var(--sel)}
+ body.v-det .thumb{width:34px;height:34px;border-radius:4px}
+ body.v-det .cue{font-size:13px}
+ body.v-det .pick{position:static;opacity:1}
+ body.v-det .info{display:contents}
+ body.v-det .sub{display:contents}
+ body.v-det .col-date,body.v-det .col-type,body.v-det .col-size{
+   color:var(--dim);font-size:12px;white-space:nowrap}
+ body.v-det .col-size{text-align:right}
+ #lb{position:fixed;inset:0;background:rgba(0,0,0,.93);display:none;align-items:center;
+   justify-content:center;z-index:60;padding:24px}
+ #lb.on{display:flex}
+ #lb video,#lb img{max-width:100%;max-height:100%;object-fit:contain;background:#000}
+ #lbx{position:absolute;top:14px;right:18px;font-size:26px;color:#fff;cursor:pointer;
+   background:none;border:0;padding:6px 10px}
 </style></head><body>
 <header>
-  <h1>Gallery</h1>
-  <a class="btn" href="/">&larr; Bridge</a>
-  <a class="btn" id="toImages" href="#">Images &rarr;</a>
-  <span class="seg">
-    <button data-v="icons" class="on">Icons</button><button data-v="list">List</button><button data-v="det">Details</button>
-  </span>
+  <h1>Videos</h1>
+  <a class="btn" href="/">Bridge</a>
+  <a class="btn" href="/images">Images</a>
+  <span class="seg"><button data-v="icons" class="on">Large icons</button><button data-v="list">List</button><button data-v="det">Details</button></span>
   <button id="reload">Reload</button>
   <button id="selAll">Select all</button>
   <button id="dlSel" disabled>Download selected</button>
   <span id="meta"></span>
 </header>
 <div id="msg">Loading…</div>
+<div id="head"><span></span><span></span><span>Name</span><span>Date modified</span><span>Type</span><span></span><span style="text-align:right">Size</span></div>
 <div id="grid"></div>
+<div id="lb"><button id="lbx">&times;</button><div class="slot"></div></div>
 <script>
-// The admin token travels in the URL fragment (#k=...) so it is never sent to the server as part of
-// the path and never lands in a server log. Same pattern the inbox page uses.
-const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
-      meta = document.getElementById('meta');
+const DL=(n)=>"/v/"+encodeURIComponent(n)+"?dl=1";
 
-// ── views: Icons / List / Details. Kept to three, no persistence gimmicks beyond remembering
-// the last choice, because Bob asked for simple and direct.
-function setView(v) {
-  document.body.className = 'view-' + v;
-  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
-  try { localStorage.setItem('afs_view', v); } catch (e) {}
-}
-document.querySelectorAll('.seg button').forEach(b => b.onclick = () => setView(b.dataset.v));
-setView((() => { try { return localStorage.getItem('afs_view') || 'icons'; } catch (e) { return 'icons'; } })());
-const when = (t) => {
-  if (!t) return '';
-  const d = new Date(t * 1000), now = Date.now() / 1000, age = now - t;
-  const rel = age < 3600 ? Math.round(age / 60) + 'm ago'
-            : age < 86400 ? Math.round(age / 3600) + 'h ago'
-            : Math.round(age / 86400) + 'd ago';
-  return d.toLocaleString(undefined, { year: '2-digit', month: 'short', day: 'numeric',
-                                       hour: '2-digit', minute: '2-digit' }) + '  ·  ' + rel;
-};
-const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
-
-async function load() {
-  msg.textContent = 'Loading…'; grid.innerHTML = '';
-  let d;
-  try {
-    const r = await fetch('/api/gallery');
-    d = await r.json();
-  } catch (e) { msg.textContent = 'Could not reach the bridge: ' + e; return; }
-  if (d.error && !(d.videos||[]).length) { msg.textContent = d.error; return; }
-  const vids = d.videos || [];
-  if (!vids.length) { msg.textContent = 'No videos on the render machine yet.'; return; }
-  msg.textContent = '';
-  meta.textContent = vids.length + ' videos · agent seen ' + (d.agent_last_seen ?? '?') + 's ago';
-  // Players are created ONLY when a card is clicked. Ten <video preload> tags would each start
-  // pulling their first bytes through the tunnel at once and make the page feel slow.
-  for (const v of vids) {
-    const c = document.createElement('div'); c.className = 'card';
-    const src = '/v/' + encodeURIComponent(v.name);
-    const pick = document.createElement('input');
-    pick.type = 'checkbox'; pick.className = 'pick'; pick.dataset.name = v.name;
-    pick.onclick = (ev) => { ev.stopPropagation(); c.classList.toggle('sel', pick.checked); sync(); };
-    const ph = document.createElement('div'); ph.className = 'ph';
-    // Poster frame. If the thumb has not been generated yet the img errors and we fall back to the
-    // old text box, so the gallery still works during the backfill rather than showing broken images.
-    const img = document.createElement('img');
-    img.loading = 'lazy'; img.alt = '';
-    img.src = '/t/' + encodeURIComponent(v.name.replace(/\.mp4$/i, '.jpg')) + '?v=' + v.bytes;
-    img.onerror = () => { img.remove(); ph.textContent = '▶ play'; };
-    const cue = document.createElement('span'); cue.className = 'cue'; cue.textContent = '▶';
-    ph.append(img, cue, pick);
-    ph.onclick = () => {
-      const el = document.createElement('video');
-      el.controls = true; el.preload = 'metadata'; el.src = src; el.autoplay = true;
-      ph.replaceWith(el);
-    };
-    c.appendChild(ph);
-    const bar = document.createElement('div'); bar.className = 'bar';
-    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = v.name;
-    const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
-    const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
-    dl.href = src + (src.includes('?') ? '&' : '?') + 'dl=1'; dl.setAttribute('download', v.name);
-    const ts = document.createElement('span'); ts.className = 'meta2';
-    ts.textContent = when(v.mtime) + (v.mtime ? '  ·  ' : '') + 'MP4';
-    bar.append(nm, sz, dl); c.appendChild(bar); c.appendChild(ts); grid.appendChild(c);
-    const t2 = document.createElement('div'); t2.className = 'ts'; t2.textContent = when(v.mtime);
-    bar.appendChild(t2);
-  }
-}
-const selAllBtn = document.getElementById('selAll'), dlSelBtn = document.getElementById('dlSel');
-
-function picks() { return [...document.querySelectorAll('.pick')]; }
-function chosen() { return picks().filter(p => p.checked).map(p => p.dataset.name); }
-function sync() {
-  const n = chosen().length;
-  dlSelBtn.disabled = n === 0;
-  dlSelBtn.textContent = n ? 'Download ' + n + ' selected' : 'Download selected';
-  selAllBtn.textContent = (n && n === picks().length) ? 'Clear selection' : 'Select all';
-}
-selAllBtn.onclick = () => {
-  const all = picks(), on = chosen().length !== all.length;
-  all.forEach(p => { p.checked = on; p.closest('.card').classList.toggle('sel', on); });
+const grid=document.getElementById('grid'),msg=document.getElementById('msg'),
+      meta=document.getElementById('meta'),lb=document.getElementById('lb');
+const kb=(n)=>n>=1048576?(n/1048576).toFixed(1)+' MB':Math.round(n/1024)+' KB';
+const when=(t)=>{ if(!t) return '—';
+  const d=new Date(t*1000);
+  return d.toLocaleDateString(undefined,{day:'2-digit',month:'short',year:'numeric'})
+       +' '+d.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'}); };
+function setView(v){
+  document.body.classList.remove('v-icons','v-list','v-det');
+  document.body.classList.add('v-'+v);
+  document.querySelectorAll('.seg button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));
+  try{localStorage.setItem('afs_view',v);}catch(e){} }
+document.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>setView(b.dataset.v));
+setView((()=>{try{return localStorage.getItem('afs_view')||'icons';}catch(e){return 'icons';}})());
+function picks(){return [...document.querySelectorAll('.pick')];}
+function chosen(){return picks().filter(p=>p.checked).map(p=>p.dataset.name);}
+function sync(){
+  const n=chosen().length,all=picks().length;
+  document.body.classList.toggle('anysel',n>0);
+  const dl=document.getElementById('dlSel'),sa=document.getElementById('selAll');
+  if(dl){dl.disabled=n===0;dl.textContent=n?('Download '+n):'Download selected';}
+  if(sa)sa.textContent=(n&&n===all)?'Clear selection':'Select all'; }
+const selAll=document.getElementById('selAll');
+if(selAll)selAll.onclick=()=>{
+  const all=picks(),on=chosen().length!==all.length;
+  all.forEach(p=>{p.checked=on;p.closest('.card').classList.toggle('sel',on);});
+  sync(); };
+async function runDownloads(names,btn,gapMs){
+  if(!names.length)return;
+  btn.disabled=true;
+  for(let i=0;i<names.length;i++){
+    btn.textContent='Downloading '+(i+1)+'/'+names.length;
+    const a=document.createElement('a');
+    a.href=DL(names[i]);a.download=names[i];
+    document.body.appendChild(a);a.click();a.remove();
+    await new Promise(r=>setTimeout(r,gapMs)); }
+  btn.disabled=false;sync(); }
+function card(v,opts){
+  const c=document.createElement('div');c.className='card';c.title=v.name;
+  const th=document.createElement('div');th.className='thumb';
+  const im=document.createElement('img');im.loading='lazy';im.alt='';im.src=opts.thumb(v);
+  im.onerror=()=>{im.style.visibility='hidden';};
+  const cue=document.createElement('span');cue.className='cue';cue.textContent=opts.cue;
+  th.append(im,cue);
+  const pk=document.createElement('input');pk.type='checkbox';pk.className='pick';pk.dataset.name=v.name;
+  pk.onclick=(e)=>{e.stopPropagation();c.classList.toggle('sel',pk.checked);sync();};
+  const info=document.createElement('div');info.className='info';
+  const nm=document.createElement('span');nm.className='name';nm.textContent=v.name;
+  const sub=document.createElement('div');sub.className='sub';
+  const dt=document.createElement('span');dt.className='col-date';dt.textContent=when(v.mtime);
+  const ty=document.createElement('span');ty.className='col-type';ty.textContent=opts.type;
+  const sz=document.createElement('span');sz.className='col-size';sz.textContent=kb(v.bytes);
+  const dl=document.createElement('a');dl.className='dl';dl.textContent='download';
+  dl.href=DL(v.name);dl.setAttribute('download',v.name);
+  dl.onclick=(e)=>e.stopPropagation();
+  sub.append(dt,ty,sz,dl);info.append(nm,sub);
+  c.append(pk,th,info);
+  c.onclick=()=>opts.open(v);
+  return c; }
+function closeLb(){lb.classList.remove('on');lb.querySelector('.slot').innerHTML='';}
+lb.onclick=(e)=>{if(e.target===lb||e.target.id==='lbx')closeLb();};
+document.addEventListener('keydown',(e)=>{if(e.key==='Escape')closeLb();});
+let lastSig="";
+async function load(){
+  msg.textContent="Loading\u2026";grid.innerHTML="";
+  let d;try{d=await (await fetch("/api/gallery",{cache:"no-store"})).json();}
+  catch(e){msg.textContent="Could not reach the bridge: "+e;return;}
+  const items=d.videos||[];
+  if(d.error&&!items.length){msg.textContent=d.error;return;}
+  if(!items.length){msg.textContent="Nothing on the render machine yet.";return;}
+  msg.textContent="";
+  lastSig=items.map(x=>x.name+":"+x.bytes).join("|");
+  meta.textContent=items.length+" items \u00b7 agent seen "+(d.agent_last_seen??"?")+"s ago";
+  for(const v of items) grid.appendChild(card(v,{
+    thumb:(x)=>"/t/"+encodeURIComponent(x.name.replace(/\\.mp4$/i,".jpg"))+"?v="+x.bytes, cue:"\u25B6", type:"MP4",
+    open:(x)=>{const el=document.createElement("video");el.controls=true;el.autoplay=true;el.src="/v/"+encodeURIComponent(x.name);lb.querySelector(".slot").replaceChildren(el);lb.classList.add("on");}
+  }));
   sync();
-};
-// ⚠ Sequential with a gap. A browser silently drops a burst of simultaneous downloads, so firing
-// 30 videos at once quietly loses most of them. Videos are 30-40 MB each, so the gap is longer
-// than the images page uses.
-dlSelBtn.onclick = async () => {
-  const names = chosen();
-  if (!names.length) return;
-  dlSelBtn.disabled = true;
-  for (let i = 0; i < names.length; i++) {
-    dlSelBtn.textContent = 'Downloading ' + (i + 1) + '/' + names.length;
-    const a = document.createElement('a');
-    a.href = '/v/' + encodeURIComponent(names[i]) + '?dl=1';
-    a.download = names[i];
-    document.body.appendChild(a); a.click(); a.remove();
-    await new Promise(r => setTimeout(r, 1500));
-  }
-  sync(); dlSelBtn.disabled = false;
-};
-document.getElementById('reload').onclick = load;
-document.getElementById('toImages').href = '/images';
+}
+document.getElementById("dlSel").onclick=(e)=>runDownloads(chosen(),e.target,1500);
+document.getElementById("reload").onclick=load;
 load();
 </script></body></html>`;
 
@@ -1427,149 +1438,188 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>Images — AI Film Bridge</title>
 <style>
- :root{--bg:#0b0d10;--card:#14181d;--line:#232a32;--ink:#e8edf2;--dim:#8b97a6;--acc:#5eead4}
+ :root{--bg:#0b0d10;--card:#14181d;--card2:#171c22;--line:#232a32;--ink:#e8edf2;--dim:#8b97a6;
+       --acc:#5eead4;--sel:#1b3a3a}
  *{box-sizing:border-box}
- body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
- header{position:sticky;top:0;z-index:5;background:rgba(11,13,16,.92);backdrop-filter:blur(8px);
-   border-bottom:1px solid var(--line);padding:14px 20px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
- h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
- a.btn,button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;
-   padding:7px 13px;font-size:13px;text-decoration:none;cursor:pointer}
- a.btn:hover,button:hover{border-color:var(--acc)}
- #meta{color:var(--dim);font-size:13px;margin-left:auto}
- #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;padding:20px}
- .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
- .card img{width:100%;aspect-ratio:1/1;object-fit:contain;display:block;background:#05070a;cursor:zoom-in}
- .bar{padding:8px 10px;display:flex;align-items:center;gap:8px;border-top:1px solid var(--line)}
- .nm{font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;
-   text-overflow:ellipsis;white-space:nowrap}
- .sz{color:var(--dim);font-size:11px;margin-left:auto;white-space:nowrap}
- .dl{color:var(--acc);font-size:12px;text-decoration:none}
- #msg{padding:26px 20px;color:var(--dim)}
- /* three views, kept deliberately simple: icons / list / details */
- .view-list #grid,.view-det #grid{display:block;padding:12px 20px}
- .view-list .card,.view-det .card{display:flex;align-items:center;gap:12px;margin:0 0 8px;
-   border-radius:8px;padding:6px 10px}
- .view-list .ph,.view-det .ph{width:64px;height:64px;aspect-ratio:auto;flex:0 0 64px;border-radius:6px}
- .view-list .card img,.view-det .card img{width:64px;height:64px;aspect-ratio:auto}
- .view-list .cue,.view-det .cue{font-size:16px}
- .view-list .bar,.view-det .bar{border:0;padding:0;flex:1}
- .view-det .meta2{color:var(--dim);font-size:11.5px;margin-left:12px;white-space:nowrap}
- .view-icons .meta2{display:none}
- .view-list .meta2{display:none}
- .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
- .seg button{border:0;border-radius:0;padding:7px 11px;background:var(--card)}
+ body{margin:0;background:var(--bg);color:var(--ink);
+      font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+ header{position:sticky;top:0;z-index:20;background:rgba(11,13,16,.94);backdrop-filter:blur(10px);
+   border-bottom:1px solid var(--line);padding:11px 18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+ h1{font-size:16px;margin:0 14px 0 0;font-weight:650;letter-spacing:-.01em}
+ a.btn,button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:7px;
+   padding:6px 12px;font-size:13px;text-decoration:none;cursor:pointer;font-family:inherit}
+ a.btn:hover,button:hover:not(:disabled){border-color:var(--acc)}
+ button:disabled{opacity:.45;cursor:default}
+ #meta{color:var(--dim);font-size:12.5px;margin-left:auto}
+ #msg{padding:30px 20px;color:var(--dim)}
+ .seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+ .seg button{border:0;border-radius:0;padding:6px 11px;background:transparent;color:var(--dim)}
  .seg button.on{background:var(--acc);color:#06231f;font-weight:650}
- .ts{color:var(--dim);font-size:11px}
- #lb{position:fixed;inset:0;background:rgba(0,0,0,.94);display:none;align-items:center;
-   justify-content:center;z-index:20;cursor:zoom-out;padding:20px}
- #lb img{max-width:100%;max-height:100%;object-fit:contain}
+ .seg button+button{border-left:1px solid var(--line)}
+ .card{background:var(--card);border:1px solid var(--line);position:relative;cursor:pointer}
+ .card:hover{border-color:#31424e}
+ .card.sel{background:var(--sel);border-color:var(--acc)}
+ .thumb{position:relative;background:#05070a;overflow:hidden;flex:none}
+ .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+ .cue{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+   color:#fff;text-shadow:0 2px 12px rgba(0,0,0,.8);pointer-events:none;opacity:.9}
+ .pick{position:absolute;top:6px;left:6px;z-index:3;width:17px;height:17px;accent-color:var(--acc);
+   cursor:pointer;opacity:0;transition:opacity .12s}
+ .card:hover .pick,.card.sel .pick,body.anysel .pick{opacity:1}
+ .name{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+   font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+ .dl{color:var(--acc);font-size:12px;text-decoration:none;white-space:nowrap}
+ .dl:hover{text-decoration:underline}
+ body.v-icons #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
+   gap:14px;padding:18px}
+ body.v-icons .card{border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+ body.v-icons .thumb{width:100%;aspect-ratio:1/1}
+ body.v-icons .cue{font-size:34px}
+ body.v-icons .info{padding:9px 11px 10px;border-top:1px solid var(--line);min-width:0}
+ body.v-icons .name{display:block;margin-bottom:3px}
+ body.v-icons .sub{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:11px}
+ body.v-icons .sub .dl{margin-left:auto}
+ body.v-icons .col-date{display:none}
+ body.v-icons #head{display:none}
+ body.v-list #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));
+   gap:2px;padding:14px 18px}
+ body.v-list .card{border-radius:6px;display:flex;align-items:center;gap:9px;padding:4px 8px;
+   border-color:transparent}
+ body.v-list .card:hover{border-color:var(--line);background:var(--card2)}
+ body.v-list .thumb{width:30px;height:30px;border-radius:4px}
+ body.v-list .cue{font-size:12px}
+ body.v-list .pick{position:static;opacity:1;flex:none}
+ body.v-list .info{min-width:0;flex:1}
+ body.v-list .sub{display:none}
+ body.v-list #head{display:none}
+ body.v-det #head{display:grid;position:sticky;top:52px;z-index:10;background:var(--bg);
+   grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;align-items:center;
+   padding:9px 26px;color:var(--dim);font-size:11px;font-weight:600;letter-spacing:.04em;
+   text-transform:uppercase;border-bottom:1px solid var(--line)}
+ body.v-det #grid{display:block;padding:0 18px 24px}
+ body.v-det .card{display:grid;grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;
+   align-items:center;padding:5px 8px;border:0;border-bottom:1px solid #1a2027;background:transparent}
+ body.v-det .card:hover{background:var(--card2)}
+ body.v-det .card.sel{background:var(--sel)}
+ body.v-det .thumb{width:34px;height:34px;border-radius:4px}
+ body.v-det .cue{font-size:13px}
+ body.v-det .pick{position:static;opacity:1}
+ body.v-det .info{display:contents}
+ body.v-det .sub{display:contents}
+ body.v-det .col-date,body.v-det .col-type,body.v-det .col-size{
+   color:var(--dim);font-size:12px;white-space:nowrap}
+ body.v-det .col-size{text-align:right}
+ #lb{position:fixed;inset:0;background:rgba(0,0,0,.93);display:none;align-items:center;
+   justify-content:center;z-index:60;padding:24px}
+ #lb.on{display:flex}
+ #lb video,#lb img{max-width:100%;max-height:100%;object-fit:contain;background:#000}
+ #lbx{position:absolute;top:14px;right:18px;font-size:26px;color:#fff;cursor:pointer;
+   background:none;border:0;padding:6px 10px}
 </style></head><body>
 <header>
   <h1>Images</h1>
-  <a class="btn" href="/">&larr; Bridge</a>
-  <a class="btn" id="toGallery" href="#">&larr; Videos</a>
-  <span class="seg">
-    <button data-v="icons" class="on">Icons</button><button data-v="list">List</button><button data-v="det">Details</button>
-  </span>
+  <a class="btn" href="/">Bridge</a>
+  <a class="btn" href="/gallery">Videos</a>
+  <span class="seg"><button data-v="icons" class="on">Large icons</button><button data-v="list">List</button><button data-v="det">Details</button></span>
   <button id="reload">Reload</button>
-  <button id="dlAll">Download all</button>
+  <button id="selAll">Select all</button>
+  <button id="dlSel" disabled>Download selected</button>
   <span id="meta"></span>
 </header>
 <div id="msg">Loading…</div>
+<div id="head"><span></span><span></span><span>Name</span><span>Date modified</span><span>Type</span><span></span><span style="text-align:right">Size</span></div>
 <div id="grid"></div>
-<div id="lb"><img alt=""></div>
+<div id="lb"><button id="lbx">&times;</button><div class="slot"></div></div>
 <script>
-const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
-      meta = document.getElementById('meta'), lb = document.getElementById('lb');
+const DL=(n)=>"/i/"+encodeURIComponent(n)+"?dl=1";
 
-// ── views: Icons / List / Details. Kept to three, no persistence gimmicks beyond remembering
-// the last choice, because Bob asked for simple and direct.
-function setView(v) {
-  document.body.className = 'view-' + v;
-  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
-  try { localStorage.setItem('afs_view', v); } catch (e) {}
+const grid=document.getElementById('grid'),msg=document.getElementById('msg'),
+      meta=document.getElementById('meta'),lb=document.getElementById('lb');
+const kb=(n)=>n>=1048576?(n/1048576).toFixed(1)+' MB':Math.round(n/1024)+' KB';
+const when=(t)=>{ if(!t) return '—';
+  const d=new Date(t*1000);
+  return d.toLocaleDateString(undefined,{day:'2-digit',month:'short',year:'numeric'})
+       +' '+d.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'}); };
+function setView(v){
+  document.body.classList.remove('v-icons','v-list','v-det');
+  document.body.classList.add('v-'+v);
+  document.querySelectorAll('.seg button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));
+  try{localStorage.setItem('afs_view',v);}catch(e){} }
+document.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>setView(b.dataset.v));
+setView((()=>{try{return localStorage.getItem('afs_view')||'icons';}catch(e){return 'icons';}})());
+function picks(){return [...document.querySelectorAll('.pick')];}
+function chosen(){return picks().filter(p=>p.checked).map(p=>p.dataset.name);}
+function sync(){
+  const n=chosen().length,all=picks().length;
+  document.body.classList.toggle('anysel',n>0);
+  const dl=document.getElementById('dlSel'),sa=document.getElementById('selAll');
+  if(dl){dl.disabled=n===0;dl.textContent=n?('Download '+n):'Download selected';}
+  if(sa)sa.textContent=(n&&n===all)?'Clear selection':'Select all'; }
+const selAll=document.getElementById('selAll');
+if(selAll)selAll.onclick=()=>{
+  const all=picks(),on=chosen().length!==all.length;
+  all.forEach(p=>{p.checked=on;p.closest('.card').classList.toggle('sel',on);});
+  sync(); };
+async function runDownloads(names,btn,gapMs){
+  if(!names.length)return;
+  btn.disabled=true;
+  for(let i=0;i<names.length;i++){
+    btn.textContent='Downloading '+(i+1)+'/'+names.length;
+    const a=document.createElement('a');
+    a.href=DL(names[i]);a.download=names[i];
+    document.body.appendChild(a);a.click();a.remove();
+    await new Promise(r=>setTimeout(r,gapMs)); }
+  btn.disabled=false;sync(); }
+function card(v,opts){
+  const c=document.createElement('div');c.className='card';c.title=v.name;
+  const th=document.createElement('div');th.className='thumb';
+  const im=document.createElement('img');im.loading='lazy';im.alt='';im.src=opts.thumb(v);
+  im.onerror=()=>{im.style.visibility='hidden';};
+  const cue=document.createElement('span');cue.className='cue';cue.textContent=opts.cue;
+  th.append(im,cue);
+  const pk=document.createElement('input');pk.type='checkbox';pk.className='pick';pk.dataset.name=v.name;
+  pk.onclick=(e)=>{e.stopPropagation();c.classList.toggle('sel',pk.checked);sync();};
+  const info=document.createElement('div');info.className='info';
+  const nm=document.createElement('span');nm.className='name';nm.textContent=v.name;
+  const sub=document.createElement('div');sub.className='sub';
+  const dt=document.createElement('span');dt.className='col-date';dt.textContent=when(v.mtime);
+  const ty=document.createElement('span');ty.className='col-type';ty.textContent=opts.type;
+  const sz=document.createElement('span');sz.className='col-size';sz.textContent=kb(v.bytes);
+  const dl=document.createElement('a');dl.className='dl';dl.textContent='download';
+  dl.href=DL(v.name);dl.setAttribute('download',v.name);
+  dl.onclick=(e)=>e.stopPropagation();
+  sub.append(dt,ty,sz,dl);info.append(nm,sub);
+  c.append(pk,th,info);
+  c.onclick=()=>opts.open(v);
+  return c; }
+function closeLb(){lb.classList.remove('on');lb.querySelector('.slot').innerHTML='';}
+lb.onclick=(e)=>{if(e.target===lb||e.target.id==='lbx')closeLb();};
+document.addEventListener('keydown',(e)=>{if(e.key==='Escape')closeLb();});
+let lastSig="";
+async function load(){
+  msg.textContent="Loading\u2026";grid.innerHTML="";
+  let d;try{d=await (await fetch("/api/images",{cache:"no-store"})).json();}
+  catch(e){msg.textContent="Could not reach the bridge: "+e;return;}
+  const items=d.images||[];
+  if(d.error&&!items.length){msg.textContent=d.error;return;}
+  if(!items.length){msg.textContent="Nothing on the render machine yet.";return;}
+  msg.textContent="";
+  lastSig=items.map(x=>x.name+":"+x.bytes).join("|");
+  meta.textContent=items.length+" items \u00b7 agent seen "+(d.agent_last_seen??"?")+"s ago";
+  for(const v of items) grid.appendChild(card(v,{
+    thumb:(x)=>"/is/"+encodeURIComponent(x.name)+"?v="+x.bytes, cue:"", type:"JPG",
+    open:(x)=>{const el=document.createElement("img");el.src="/i/"+encodeURIComponent(x.name)+"?v="+x.bytes;lb.querySelector(".slot").replaceChildren(el);lb.classList.add("on");}
+  }));
+  sync();
 }
-document.querySelectorAll('.seg button').forEach(b => b.onclick = () => setView(b.dataset.v));
-setView((() => { try { return localStorage.getItem('afs_view') || 'icons'; } catch (e) { return 'icons'; } })());
-const when = (t) => {
-  if (!t) return '';
-  const d = new Date(t * 1000), now = Date.now() / 1000, age = now - t;
-  const rel = age < 3600 ? Math.round(age / 60) + 'm ago'
-            : age < 86400 ? Math.round(age / 3600) + 'h ago'
-            : Math.round(age / 86400) + 'd ago';
-  return d.toLocaleString(undefined, { year: '2-digit', month: 'short', day: 'numeric',
-                                       hour: '2-digit', minute: '2-digit' }) + '  ·  ' + rel;
-};
-const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
-let names = [];
-
-lb.onclick = () => { lb.style.display = 'none'; lb.querySelector('img').src = ''; };
-
-async function load() {
-  msg.textContent = 'Loading…'; grid.innerHTML = '';
-  let d;
-  try {
-    const r = await fetch('/api/images');
-    d = await r.json();
-  } catch (e) { msg.textContent = 'Could not reach the bridge: ' + e; return; }
-  if (d.error && !(d.images||[]).length) { msg.textContent = d.error; return; }
-  const imgs = d.images || [];
-  if (!imgs.length) { msg.textContent = 'No stills on the render machine yet.'; return; }
-  msg.textContent = '';
-  names = imgs.map(x => x.name);
-  meta.textContent = imgs.length + ' images · agent seen ' + (d.agent_last_seen ?? '?') + 's ago';
-  for (const v of imgs) {
-    const src = '/i/' + encodeURIComponent(v.name) + '?v=' + v.bytes;
-    const prev = '/is/' + encodeURIComponent(v.name) + '?v=' + v.bytes;
-    const c = document.createElement('div'); c.className = 'card';
-    const im = document.createElement('img');
-    im.loading = 'lazy'; im.src = prev; im.alt = v.name;
-    im.onclick = () => { lb.querySelector('img').src = src; lb.style.display = 'flex'; };
-    const bar = document.createElement('div'); bar.className = 'bar';
-    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = v.name;
-    const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
-    const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
-    dl.href = src + (src.includes('?') ? '&' : '?') + 'dl=1'; dl.setAttribute('download', v.name);
-    const ts = document.createElement('span'); ts.className = 'meta2';
-    ts.textContent = when(v.mtime) + (v.mtime ? '  ·  ' : '') + 'JPG 1:1';
-    const t2 = document.createElement('div'); t2.className = 'ts'; t2.textContent = when(v.mtime);
-    bar.append(nm, sz, dl, t2); c.append(im, bar, ts); grid.appendChild(c);
-  }
-}
-
-// Sequential rather than all-at-once: a browser silently drops a burst of simultaneous downloads,
-// so each is triggered with a gap and the button reports progress.
-document.getElementById('dlAll').onclick = async (e) => {
-  const btn = e.target;
-  if (!names.length) return;
-  btn.disabled = true;
-  for (let i = 0; i < names.length; i++) {
-    btn.textContent = 'Downloading ' + (i+1) + '/' + names.length;
-    const a = document.createElement('a');
-    a.href = '/i/' + encodeURIComponent(names[i]) + '' + '&dl=1';
-    a.download = names[i];
-    document.body.appendChild(a); a.click(); a.remove();
-    await new Promise(r => setTimeout(r, 700));
-  }
-  btn.textContent = 'Download all'; btn.disabled = false;
-};
-document.getElementById('reload').onclick = load;
-document.getElementById('toGallery').href = '/gallery';
+document.getElementById("dlSel").onclick=(e)=>runDownloads(chosen(),e.target,700);
+setInterval(async()=>{if(document.hidden)return;
+  try{const d=await (await fetch("/api/images",{cache:"no-store"})).json();
+    const sig=(d.images||[]).map(x=>x.name+":"+x.bytes).join("|");
+    if(sig&&sig!==lastSig)load();}catch(e){}
+},20000);
+document.getElementById("reload").onclick=load;
 load();
-// Bob, 2026-08-08: "I want REALTIME UPDATES there ... my VA doesn't have updated data".
-// Poll every 20 s and only redraw when the set actually changed, so a scroll position is not
-// thrown away on every tick. Pauses while the tab is hidden.
-let lastSig = '';
-setInterval(async () => {
-  if (document.hidden) return;
-  try {
-    const r = await fetch('/api/images', { cache: 'no-store' });
-    const d = await r.json();
-    const sig = (d.images || []).map(x => x.name + ':' + x.bytes).join('|');
-    if (sig && sig !== lastSig) { lastSig = sig; load(); }
-  } catch (e) { /* transient, next tick retries */ }
-}, 20000);
 </script></body></html>`;
 
 const LOGIN_HTML = `<!doctype html><html lang="en"><head>

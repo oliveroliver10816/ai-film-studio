@@ -345,3 +345,35 @@ Fixed three ways so it cannot recur:
   stray 9:16 can never reach the folder again whatever a recipe says
 
 **Verified after: 18 of 18 served images are 1:1, zero non-square.**
+
+## ⚠️ THE VIEWS WERE A FLEX HACK, NOT A DESIGN — REBUILT 2026-08-08
+
+Bob: *"the VIEW feature ... is just so fucking shit ... I told you specifically that you need to use
+the setup like we have in Windows, but look at what you did instead?"* And: *"The image names in
+/images webpage are not visible and hide behind the card."*
+
+Both complaints were the same root cause. I bolted the views on by overriding a few flex properties
+on the existing card instead of designing three layouts. The card's bottom bar then held **four**
+items in one flex row — name, size, download link, timestamp — and in a 240px column the name is the
+only one that can shrink, so it collapsed to nothing. **The name disappearing was not a z-index or
+overflow bug; it was four things fighting for one row.**
+
+**Rebuilt as three real layouts**, each with its own grid, driven by a `body.v-*` class:
+
+| view | layout |
+|---|---|
+| **Large icons** | tile grid, poster on top, **name on its own full-width line**, meta beneath it |
+| **List** | compact multi-column rows, 30px icon + name only — Explorer's List, not a stack of cards |
+| **Details** | a real table: sticky header row and aligned columns — **Name · Date modified · Type · Size** — using `display:contents` so one card element lays out as table cells |
+
+Also fixed while in there:
+- **playback is a modal now**, not an inline element swap — an inline swap only made sense in the
+  icon grid and broke the layout in the other two views
+- selection checkboxes appear on hover (and stay while anything is selected) rather than sitting on
+  the poster permanently
+- one shared CSS/JS body for both pages, generated from one source, so they cannot drift apart —
+  drift is what produced the duplicate-`when` SyntaxError that blanked the gallery
+- `title` on every card, so the full name is available even when the column truncates it
+
+**Verified after deploy:** 92 videos and 38 images all timestamped, a 15 MB download in 0.4 s, and a
+12-card preview grid in **291 KB / 0.8 s**.
