@@ -318,3 +318,30 @@ The square frame used `object-fit: cover`, which fills the box by cutting the ov
 Three separate times a route tested 404 immediately after `wrangler deploy` and 200 a few seconds
 later. **Wait before testing, or a working route looks broken and sends you debugging the wrong
 thing.**
+
+## ⚠⚠ THE SIZE-SORTED LISTING WAS BIASED AGAINST 1:1 (2026-08-08)
+
+Bob: *"the images in /images show only 9:16 and I told you that we only need 1:1. what's happening?"*
+
+Measured: **13 of 13 images being served were 9:16 and ZERO were 1:1**, while 18 square stills sat on
+disk. Two causes compounding, and the second is the one that matters:
+
+1. They were leftovers from before the 1:1 switch, and
+2. ⭐ **the uploader's 200-item listing sorts by SIZE, so it is systematically biased against square
+   images.** A 1080x1920 still is ~1.8x the bytes of a 1080x1080 one, so **every square image loses
+   that cut to a portrait one**. The 1:1 files that had already rendered were being hidden by the
+   very cap the manifest was written to fix — and the manifest job was queued BEHIND the batch, so
+   it had not run yet.
+
+**A capped listing does not fail randomly. It fails in whatever direction the sort key points**, and
+here the sort key was correlated with exactly the property being filtered on. That is why the
+symptom read as "the pipeline is still making 9:16" when it was not.
+
+Fixed three ways so it cannot recur:
+- the 13 non-square stills were **deleted by reading each JPEG's own SOF header**, not by filename —
+  filenames could not be trusted, because the 1:1 rerun overwrites the same names the 9:16 run used
+- the manifest is now written and `/api/images` reports `source: manifest`
+- ⭐ **the still-extraction step now asserts the shape and refuses to write a non-square file**, so a
+  stray 9:16 can never reach the folder again whatever a recipe says
+
+**Verified after: 18 of 18 served images are 1:1, zero non-square.**
