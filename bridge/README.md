@@ -242,3 +242,34 @@ the 206s.
 Also fixed after the first verify pass: the download header was only applied on a cache MISS (a cache
 hit returned early and behaved like play), and the sort was alphabetical, which put `WINDOW` above
 `WELDER` instead of newest-first — it now sorts on the four-digit library number.
+
+## IMAGES PAGE (added 2026-08-08)
+
+Bob: *"I want you to put the image on the Bridge too. And they should be on another page like
+/images and gallery on /gallery ... so that I can collect them from a different pc if needed."*
+
+**`/images`** — square grid of every still in `D:\aifilm\out\stills`, newest first, click for a
+full-size lightbox, per-image download, and a **Download all** button. Reached from the **Images**
+button on the bridge header, or from the Videos page and back. Same edge-cache design as `/v/`:
+`/i/<name>.jpg` pulls from the Beast once and is served from Cloudflare thereafter — measured
+**0.5 s cold, 0.06 s warm**.
+
+⚠ **Download all is SEQUENTIAL with a 700 ms gap.** A browser silently drops a burst of simultaneous
+downloads, so firing 50 at once quietly loses most of them; the button walks them one at a time and
+reports progress.
+
+### ⚠⚠ THE UPLOADER'S LISTING CAPS AT 200 FILES SORTED BY SIZE
+`uploader.py`'s `/api/outputs` does `items.sort(key=-bytes)` then `items[:200]`. Once the library
+reached 92 videos, the older project folders pushed **14 of 31 stills below the cutoff** and the page
+showed 17 — which is indistinguishable from "only 17 exist". A capped listing that silently drops
+rows is worse than an error.
+
+**Fix:** a manifest at `stills/_index.json`, rewritten after every still is extracted, is now the
+authority; the capped listing is only a fallback, and `/api/images` reports which one it used in a
+`source` field. The same cap will eventually bite the VIDEO gallery too — 92 videos are safely at the
+top of a size-sorted list today, but that is luck, not design.
+
+## THUMBNAILS ARE NOW AUTOMATIC
+The v16 batch shipped with no posters because the backfill had already run. Every batch's processing
+job now generates its own thumbnails for anything missing, so a new batch can never again arrive
+without them. Verified: **92 videos, 92 thumbnails.**

@@ -475,6 +475,128 @@ export default {
       return asDownload(resp);
     }
 
+
+    // Poster frame for a video. Bob, 2026-08-07: "none of those videos as a thumbnail or a
+    // scene/frame from the respective videos itself". Same edge-cache design as /v/: the Beast is
+    // touched once per thumbnail, everything after is served from Cloudflare. A thumb is ~30 KB, so
+    // a full grid of 72 costs about 2 MB once and nothing thereafter.
+    if (p.startsWith("/t/")) {
+      const k = url.searchParams.get("k") || "";
+      if (!env.ADMIN_TOKEN || k !== env.ADMIN_TOKEN) return new Response("forbidden", { status: 403 });
+      const name = decodeURIComponent(p.slice(3));
+      if (!/^[A-Za-z0-9._-]+\.jpg$/.test(name)) return new Response("bad name", { status: 400 });
+      const clean = new URL("/t/" + encodeURIComponent(name), url.origin).toString();
+      const cache = caches.default;
+      const hit = await cache.match(new Request(clean));
+      if (hit) return hit;
+      const row = await env.DB.prepare(
+        `SELECT inbox_url FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
+          ORDER BY last_seen DESC LIMIT 1`).first();
+      if (!row || !row.inbox_url) return new Response("offline", { status: 503 });
+      const origin = await fetch(
+        row.inbox_url + "/get/thumbs/" + encodeURIComponent(name) +
+        "?t=" + encodeURIComponent(env.UPLOAD_TOKEN));
+      // A missing thumbnail is normal until the backfill job has run, and must NOT be cached as a
+      // failure — otherwise the poster stays blank for a year once the file does appear.
+      if (!origin.ok) return new Response("no thumb", { status: 404, headers: { "cache-control": "no-store" } });
+      const resp = new Response(origin.body, {
+        headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=31536000, immutable" },
+      });
+      ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
+      return resp;
+    }
+
+
+    // ================================================================ IMAGES
+    // Bob, 2026-08-08: "I want you to put the image on the Bridge too. And they should be on
+    // another page like /images and gallery on /gallery ... the images must also be properly
+    // sitting in /images folder ... so that I can collect them from a different pc if needed."
+    //
+    // Same shape as the video gallery: listed off the render machine, streamed through the worker
+    // and EDGE CACHED so the Beast is touched once per file rather than once per view. Stills live
+    // in D:\aifilm\out\stills, which is a different folder from out\video (ComfyUI masters) and
+    // out\videos (the numbered library) — see the still-pipeline notes.
+    if (p === "/api/images") {
+      if (!adminOK(request, env, url)) return json({ error: "forbidden" }, 403);
+      const row = await env.DB.prepare(
+        `SELECT inbox_url, last_seen FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
+          ORDER BY last_seen DESC LIMIT 1`).first();
+      if (!row || !row.inbox_url) return json({ images: [], error: "no inbox url reported yet" });
+      // ⚠⚠ THE UPLOADER'S /api/outputs CAPS AT 200 ITEMS SORTED BY SIZE DESCENDING. Measured with
+      // 92 videos plus the older project folders in the way, 14 of 31 stills fell below the cutoff
+      // and the page silently showed 17 — which looks exactly like "only 17 exist". So the manifest
+      // written beside the stills is the authority, and the capped listing is only a fallback.
+      let items = [];
+      let viaManifest = false;
+      try {
+        const man = await fetch(row.inbox_url + "/get/stills/_index.json?t=" +
+                                encodeURIComponent(env.UPLOAD_TOKEN), { cf: { cacheTtl: 20 } });
+        if (man.ok) {
+          const m = await man.json();
+          items = (m.stills || []).map((x) => ({ path: "stills/" + x.name, bytes: x.bytes }));
+          viaManifest = true;
+        }
+      } catch (e) { /* fall through to the capped listing */ }
+      if (!viaManifest) {
+        try {
+          const r = await fetch(row.inbox_url + "/api/outputs?t=" + encodeURIComponent(env.UPLOAD_TOKEN),
+                                { cf: { cacheTtl: 20 } });
+          if (!r.ok) {
+            const body = (await r.text()).slice(0, 200);
+            return json({ images: [], error: `render machine returned ${r.status}: ${body}` });
+          }
+          items = await r.json();
+        } catch (e) { return json({ images: [], error: String(e) }); }
+      }
+      const images = items
+        .filter((x) => /\.jpg$/i.test(x.path) && /^stills\//i.test(x.path) && !/_index/.test(x.path))
+        .map((x) => ({ name: x.path.replace(/^stills\//i, ""), bytes: x.bytes }))
+        .map((x) => ({ ...x, n: parseInt((x.name.match(/(\d+)\.jpg$/) || [0, 0])[1], 10) }))
+        .sort((a, b) => b.n - a.n);
+      return json({ images, agent_last_seen: now() - row.last_seen,
+                     source: viaManifest ? "manifest" : "capped-listing (may be incomplete)" });
+    }
+
+    if (p.startsWith("/i/")) {
+      const k = url.searchParams.get("k") || "";
+      if (!env.ADMIN_TOKEN || k !== env.ADMIN_TOKEN) return new Response("forbidden", { status: 403 });
+      const name = decodeURIComponent(p.slice(3));
+      if (!/^[A-Za-z0-9._-]+\.jpg$/.test(name)) return new Response("bad name", { status: 400 });
+      const clean = new URL("/i/" + encodeURIComponent(name), url.origin).toString();
+      const cache = caches.default;
+      const wantsDownload = !!url.searchParams.get("dl");
+      const asDownload = (r) => {
+        if (!wantsDownload) return r;
+        const dh = new Headers(r.headers);
+        dh.set("content-disposition", `attachment; filename="${name}"`);
+        return new Response(r.body, { status: r.status, headers: dh });
+      };
+      const hit = await cache.match(new Request(clean));
+      if (hit) return asDownload(hit);
+      const row = await env.DB.prepare(
+        `SELECT inbox_url FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
+          ORDER BY last_seen DESC LIMIT 1`).first();
+      if (!row || !row.inbox_url) return new Response("render machine offline", { status: 503 });
+      const origin = await fetch(
+        row.inbox_url + "/get/stills/" + encodeURIComponent(name) +
+        "?t=" + encodeURIComponent(env.UPLOAD_TOKEN));
+      if (!origin.ok) return new Response("not found", { status: origin.status });
+      const resp = new Response(origin.body, {
+        headers: {
+          "content-type": "image/jpeg",
+          "cache-control": "public, max-age=31536000, immutable",
+        },
+      });
+      ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
+      return asDownload(resp);
+    }
+
+    if (p === "/images") {
+      return new Response(IMAGES_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+
     if (p === "/gallery") {
       return new Response(GALLERY_HTML, {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
@@ -660,6 +782,7 @@ a{color:var(--steel)}
   </div>
   <div class="row" style="margin:0">
     <button class="ghost" onclick="openGallery()">Gallery</button>
+    <button class="ghost" onclick="openImages()">Images</button>
     <button class="ghost" id="themeBtn" onclick="toggleTheme()">Dark</button>
     <button class="ghost" id="refreshBtn" onclick="manualRefresh()">Refresh</button>
     <button class="ghost" onclick="localStorage.removeItem('afs_k');location.reload()">Lock</button>
@@ -716,6 +839,11 @@ const BUILD='2026-08-04.3';
 function applyTheme(t){document.documentElement.setAttribute('data-theme',t);
   localStorage.setItem('afs_theme',t);
   const b=document.getElementById('themeBtn'); if(b)b.textContent=(t==='dark'?'Light':'Dark')}
+function openImages(){
+  const k = localStorage.getItem('afs_k') || '';
+  location.href = '/images#k=' + encodeURIComponent(k);
+}
+
 function openGallery(){
   const k = localStorage.getItem('afs_k') || '';
   location.href = '/gallery#k=' + encodeURIComponent(k);
@@ -935,11 +1063,16 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
  .dl{color:var(--acc);font-size:12px;text-decoration:none}
  #msg{padding:26px 20px;color:var(--dim)}
  .ph{aspect-ratio:9/16;display:flex;align-items:center;justify-content:center;color:var(--dim);
-   font-size:12px;cursor:pointer;background:#000}
+   font-size:12px;cursor:pointer;background:#000;position:relative;overflow:hidden}
+ .ph img{width:100%;height:100%;object-fit:cover;display:block}
+ .ph .cue{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+   font-size:34px;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.75);opacity:.85;pointer-events:none}
+ .ph:hover .cue{opacity:1}
 </style></head><body>
 <header>
   <h1>Gallery</h1>
   <a class="btn" href="/">&larr; Bridge</a>
+  <a class="btn" id="toImages" href="#">Images &rarr;</a>
   <button id="reload">Reload</button>
   <span id="meta"></span>
 </header>
@@ -971,7 +1104,15 @@ async function load() {
   for (const v of vids) {
     const c = document.createElement('div'); c.className = 'card';
     const src = '/v/' + encodeURIComponent(v.name) + '?k=' + encodeURIComponent(k);
-    const ph = document.createElement('div'); ph.className = 'ph'; ph.textContent = '▶ play';
+    const ph = document.createElement('div'); ph.className = 'ph';
+    // Poster frame. If the thumb has not been generated yet the img errors and we fall back to the
+    // old text box, so the gallery still works during the backfill rather than showing broken images.
+    const img = document.createElement('img');
+    img.loading = 'lazy'; img.alt = '';
+    img.src = '/t/' + encodeURIComponent(v.name.replace(/\.mp4$/i, '.jpg')) + '?k=' + encodeURIComponent(k);
+    img.onerror = () => { img.remove(); ph.textContent = '▶ play'; };
+    const cue = document.createElement('span'); cue.className = 'cue'; cue.textContent = '▶';
+    ph.append(img, cue);
     ph.onclick = () => {
       const el = document.createElement('video');
       el.controls = true; el.preload = 'metadata'; el.src = src; el.autoplay = true;
@@ -987,5 +1128,103 @@ async function load() {
   }
 }
 document.getElementById('reload').onclick = load;
+document.getElementById('toImages').href = '/images#k=' + encodeURIComponent(k);
+load();
+</script></body></html>`;
+
+const IMAGES_HTML = `<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Images — AI Film Bridge</title>
+<style>
+ :root{--bg:#0b0d10;--card:#14181d;--line:#232a32;--ink:#e8edf2;--dim:#8b97a6;--acc:#5eead4}
+ *{box-sizing:border-box}
+ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+ header{position:sticky;top:0;z-index:5;background:rgba(11,13,16,.92);backdrop-filter:blur(8px);
+   border-bottom:1px solid var(--line);padding:14px 20px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+ h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
+ a.btn,button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;
+   padding:7px 13px;font-size:13px;text-decoration:none;cursor:pointer}
+ a.btn:hover,button:hover{border-color:var(--acc)}
+ #meta{color:var(--dim);font-size:13px;margin-left:auto}
+ #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;padding:20px}
+ .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+ .card img{width:100%;aspect-ratio:1/1;object-fit:cover;display:block;background:#000;cursor:zoom-in}
+ .bar{padding:8px 10px;display:flex;align-items:center;gap:8px;border-top:1px solid var(--line)}
+ .nm{font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;
+   text-overflow:ellipsis;white-space:nowrap}
+ .sz{color:var(--dim);font-size:11px;margin-left:auto;white-space:nowrap}
+ .dl{color:var(--acc);font-size:12px;text-decoration:none}
+ #msg{padding:26px 20px;color:var(--dim)}
+ #lb{position:fixed;inset:0;background:rgba(0,0,0,.94);display:none;align-items:center;
+   justify-content:center;z-index:20;cursor:zoom-out;padding:20px}
+ #lb img{max-width:100%;max-height:100%;object-fit:contain}
+</style></head><body>
+<header>
+  <h1>Images</h1>
+  <a class="btn" href="/">&larr; Bridge</a>
+  <a class="btn" id="toGallery" href="#">&larr; Videos</a>
+  <button id="reload">Reload</button>
+  <button id="dlAll">Download all</button>
+  <span id="meta"></span>
+</header>
+<div id="msg">Loading…</div>
+<div id="grid"></div>
+<div id="lb"><img alt=""></div>
+<script>
+const k = new URLSearchParams(location.hash.slice(1)).get('k') || '';
+const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
+      meta = document.getElementById('meta'), lb = document.getElementById('lb');
+const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
+let names = [];
+
+lb.onclick = () => { lb.style.display = 'none'; lb.querySelector('img').src = ''; };
+
+async function load() {
+  if (!k) { msg.textContent = 'Add your admin key to the address as #k=YOUR_TOKEN'; return; }
+  msg.textContent = 'Loading…'; grid.innerHTML = '';
+  let d;
+  try {
+    const r = await fetch('/api/images', { headers: { 'x-admin-token': k } });
+    d = await r.json();
+  } catch (e) { msg.textContent = 'Could not reach the bridge: ' + e; return; }
+  if (d.error && !(d.images||[]).length) { msg.textContent = d.error; return; }
+  const imgs = d.images || [];
+  if (!imgs.length) { msg.textContent = 'No stills on the render machine yet.'; return; }
+  msg.textContent = '';
+  names = imgs.map(x => x.name);
+  meta.textContent = imgs.length + ' images · agent seen ' + (d.agent_last_seen ?? '?') + 's ago';
+  for (const v of imgs) {
+    const src = '/i/' + encodeURIComponent(v.name) + '?k=' + encodeURIComponent(k);
+    const c = document.createElement('div'); c.className = 'card';
+    const im = document.createElement('img');
+    im.loading = 'lazy'; im.src = src; im.alt = v.name;
+    im.onclick = () => { lb.querySelector('img').src = src; lb.style.display = 'flex'; };
+    const bar = document.createElement('div'); bar.className = 'bar';
+    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = v.name;
+    const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
+    const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
+    dl.href = src + '&dl=1'; dl.setAttribute('download', v.name);
+    bar.append(nm, sz, dl); c.append(im, bar); grid.appendChild(c);
+  }
+}
+
+// Sequential rather than all-at-once: a browser silently drops a burst of simultaneous downloads,
+// so each is triggered with a gap and the button reports progress.
+document.getElementById('dlAll').onclick = async (e) => {
+  const btn = e.target;
+  if (!names.length) return;
+  btn.disabled = true;
+  for (let i = 0; i < names.length; i++) {
+    btn.textContent = 'Downloading ' + (i+1) + '/' + names.length;
+    const a = document.createElement('a');
+    a.href = '/i/' + encodeURIComponent(names[i]) + '?k=' + encodeURIComponent(k) + '&dl=1';
+    a.download = names[i];
+    document.body.appendChild(a); a.click(); a.remove();
+    await new Promise(r => setTimeout(r, 700));
+  }
+  btn.textContent = 'Download all'; btn.disabled = false;
+};
+document.getElementById('reload').onclick = load;
+document.getElementById('toGallery').href = '/gallery#k=' + encodeURIComponent(k);
 load();
 </script></body></html>`;
