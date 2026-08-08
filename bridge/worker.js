@@ -53,10 +53,10 @@ Get-ChildItem $vid -Filter *.mp4 | ForEach-Object {
     if ($LASTEXITCODE -eq 0) { $made++ }
   }
 }
-$ti = Get-ChildItem $th -Filter *.jpg | ForEach-Object { @{ name = $_.Name; bytes = [int]$_.Length } }
+$ti = Get-ChildItem $th -Filter *.jpg | ForEach-Object { @{ name = $_.Name; bytes = [int]$_.Length; mtime = [int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s)) } }
 @{ thumbs = @($ti) } | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding UTF8 "$th\_index.json"
 if (Test-Path $st) {
-  $si = Get-ChildItem $st -Filter *.jpg | ForEach-Object { @{ name = $_.Name; bytes = [int]$_.Length } }
+  $si = Get-ChildItem $st -Filter *.jpg | ForEach-Object { @{ name = $_.Name; bytes = [int]$_.Length; mtime = [int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s)) } }
   @{ stills = @($si) } | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding UTF8 "$st\_index.json"
 }
 "thumbs made=$made total=" + @($ti).Count
@@ -493,9 +493,18 @@ export default {
         }
         items = await r.json();
       } catch (e) { return json({ videos: [], error: String(e) }); }
+      // the thumbnail manifest carries mtime per file and shares the video's basename, so it
+      // doubles as the timestamp source without a second call to the machine
+      let mt = {};
+      try {
+        const tm = await fetch(row.inbox_url + "/get/thumbs/_index.json?t=" +
+                               encodeURIComponent(env.UPLOAD_TOKEN), { cache: "no-store" });
+        if (tm.ok) for (const x of ((await tm.json()).thumbs || [])) mt[x.name] = x.mtime;
+      } catch (e) { /* timestamps are a nicety, not a blocker */ }
       const videos = items
         .filter((x) => /\.mp4$/i.test(x.path) && /^videos\//i.test(x.path))
-        .map((x) => ({ path: x.path, name: x.path.replace(/^videos\//i, ""), bytes: x.bytes }))
+        .map((x) => ({ path: x.path, name: x.path.replace(/^videos\//i, ""), bytes: x.bytes,
+                       mtime: mt[x.path.replace(/^videos\//i, "").replace(/\.mp4$/i, ".jpg")] || null }))
         .map((x) => ({ ...x, n: parseInt((x.name.match(/_(\d{4})\.mp4$/) || [0, 0])[1], 10) }))
         .sort((a, b) => b.n - a.n);   // newest library number first
       // self-heal: enqueue a thumbnail sweep if anything is missing a poster
@@ -583,7 +592,9 @@ export default {
       if (!(await authed(request, env, url))) return new Response("forbidden", { status: 403 });
       const name = decodeURIComponent(p.slice(3));
       if (!/^[A-Za-z0-9._-]+\.jpg$/.test(name)) return new Response("bad name", { status: 400 });
-      const clean = new URL("/t/" + encodeURIComponent(name), url.origin).toString();
+      const tver = url.searchParams.get("v") || "";
+      const clean = new URL("/t/" + encodeURIComponent(name) + (tver ? "?v=" + tver : ""),
+                            url.origin).toString();
       const cache = caches.default;
       const hit = await cache.match(new Request(clean));
       if (hit) return hit;
@@ -598,9 +609,10 @@ export default {
       // failure — otherwise the poster stays blank for a year once the file does appear.
       if (!origin.ok) return new Response("no thumb", { status: 404, headers: { "cache-control": "no-store" } });
       const resp = new Response(origin.body, {
-        headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=31536000, immutable" },
+        headers: { "content-type": "image/jpeg",
+                   "cache-control": tver ? "public, max-age=31536000, immutable" : "public, max-age=30" },
       });
-      ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
+      if (tver) ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
       return resp;
     }
 
@@ -682,11 +694,12 @@ export default {
       let items = [];
       let viaManifest = false;
       try {
+        // no cacheTtl: the VA needs the list to be live, and a manifest is a few hundred bytes
         const man = await fetch(row.inbox_url + "/get/stills/_index.json?t=" +
-                                encodeURIComponent(env.UPLOAD_TOKEN), { cf: { cacheTtl: 20 } });
+                                encodeURIComponent(env.UPLOAD_TOKEN), { cache: "no-store" });
         if (man.ok) {
           const m = await man.json();
-          items = (m.stills || []).map((x) => ({ path: "stills/" + x.name, bytes: x.bytes }));
+          items = (m.stills || []).map((x) => ({ path: "stills/" + x.name, bytes: x.bytes, mtime: x.mtime }));
           viaManifest = true;
         }
       } catch (e) { /* fall through to the capped listing */ }
@@ -703,7 +716,7 @@ export default {
       }
       const images = items
         .filter((x) => /\.jpg$/i.test(x.path) && /^stills\//i.test(x.path) && !/_index/.test(x.path))
-        .map((x) => ({ name: x.path.replace(/^stills\//i, ""), bytes: x.bytes }))
+        .map((x) => ({ name: x.path.replace(/^stills\//i, ""), bytes: x.bytes, mtime: x.mtime || null }))
         .map((x) => ({ ...x, n: parseInt((x.name.match(/(\d+)\.jpg$/) || [0, 0])[1], 10) }))
         .sort((a, b) => b.n - a.n);
       return json({ images, agent_last_seen: now() - row.last_seen,
@@ -714,7 +727,10 @@ export default {
       if (!(await authed(request, env, url))) return new Response("forbidden", { status: 403 });
       const name = decodeURIComponent(p.slice(3));
       if (!/^[A-Za-z0-9._-]+\.jpg$/.test(name)) return new Response("bad name", { status: 400 });
-      const clean = new URL("/i/" + encodeURIComponent(name), url.origin).toString();
+      // version tag from the manifest: a regenerated file has a different size, so a different key
+      const ver = url.searchParams.get("v") || "";
+      const clean = new URL("/i/" + encodeURIComponent(name) + (ver ? "?v=" + ver : ""),
+                            url.origin).toString();
       const cache = caches.default;
       const wantsDownload = !!url.searchParams.get("dl");
       const asDownload = (r) => {
@@ -736,10 +752,12 @@ export default {
       const resp = new Response(origin.body, {
         headers: {
           "content-type": "image/jpeg",
-          "cache-control": "public, max-age=31536000, immutable",
+          // Only a versioned URL may be cached hard. Without ?v the content behind this name can
+          // change, so it gets a short ttl and stays fresh.
+          "cache-control": ver ? "public, max-age=31536000, immutable" : "public, max-age=30",
         },
       });
-      ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
+      if (ver) ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
       return asDownload(resp);
     }
 
@@ -1230,6 +1248,21 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
  .ph .cue{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
    font-size:34px;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.75);opacity:.85;pointer-events:none}
  .ph:hover .cue{opacity:1}
+ /* three views, kept deliberately simple: icons / list / details */
+ .view-list #grid,.view-det #grid{display:block;padding:12px 20px}
+ .view-list .card,.view-det .card{display:flex;align-items:center;gap:12px;margin:0 0 8px;
+   border-radius:8px;padding:6px 10px}
+ .view-list .ph,.view-det .ph{width:64px;height:64px;aspect-ratio:auto;flex:0 0 64px;border-radius:6px}
+ .view-list .card img,.view-det .card img{width:64px;height:64px;aspect-ratio:auto}
+ .view-list .cue,.view-det .cue{font-size:16px}
+ .view-list .bar,.view-det .bar{border:0;padding:0;flex:1}
+ .view-det .meta2{color:var(--dim);font-size:11.5px;margin-left:12px;white-space:nowrap}
+ .view-icons .meta2{display:none}
+ .view-list .meta2{display:none}
+ .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+ .seg button{border:0;border-radius:0;padding:7px 11px;background:var(--card)}
+ .seg button.on{background:var(--acc);color:#06231f;font-weight:650}
+ .ts{color:var(--dim);font-size:11px}
  .pick{position:absolute;top:8px;left:8px;z-index:2;width:22px;height:22px;cursor:pointer;
    accent-color:var(--acc)}
  .card.sel{outline:2px solid var(--acc);outline-offset:-2px}
@@ -1238,6 +1271,9 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
   <h1>Gallery</h1>
   <a class="btn" href="/">&larr; Bridge</a>
   <a class="btn" id="toImages" href="#">Images &rarr;</a>
+  <span class="seg">
+    <button data-v="icons" class="on">Icons</button><button data-v="list">List</button><button data-v="det">Details</button>
+  </span>
   <button id="reload">Reload</button>
   <button id="selAll">Select all</button>
   <button id="dlSel" disabled>Download selected</button>
@@ -1250,6 +1286,44 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
 // the path and never lands in a server log. Same pattern the inbox page uses.
 const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
       meta = document.getElementById('meta');
+
+// ── views: Icons / List / Details. Kept to three, no persistence gimmicks beyond remembering
+// the last choice, because Bob asked for simple and direct.
+function setView(v) {
+  document.body.className = 'view-' + v;
+  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  try { localStorage.setItem('afs_view', v); } catch (e) {}
+}
+document.querySelectorAll('.seg button').forEach(b => b.onclick = () => setView(b.dataset.v));
+setView((() => { try { return localStorage.getItem('afs_view') || 'icons'; } catch (e) { return 'icons'; } })());
+const when = (t) => {
+  if (!t) return '';
+  const d = new Date(t * 1000), now = Date.now() / 1000, age = now - t;
+  const rel = age < 3600 ? Math.round(age / 60) + 'm ago'
+            : age < 86400 ? Math.round(age / 3600) + 'h ago'
+            : Math.round(age / 86400) + 'd ago';
+  return d.toLocaleString(undefined, { year: '2-digit', month: 'short', day: 'numeric',
+                                       hour: '2-digit', minute: '2-digit' }) + '  ·  ' + rel;
+};
+
+// ── views: Icons / List / Details. Kept to three, no persistence gimmicks beyond remembering
+// the last choice, because Bob asked for simple and direct.
+function setView(v) {
+  document.body.className = 'view-' + v;
+  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  try { localStorage.setItem('afs_view', v); } catch (e) {}
+}
+document.querySelectorAll('.seg button').forEach(b => b.onclick = () => setView(b.dataset.v));
+setView((() => { try { return localStorage.getItem('afs_view') || 'icons'; } catch (e) { return 'icons'; } })());
+const when = (t) => {
+  if (!t) return '';
+  const d = new Date(t * 1000), now = Date.now() / 1000, age = now - t;
+  const rel = age < 3600 ? Math.round(age / 60) + 'm ago'
+            : age < 86400 ? Math.round(age / 3600) + 'h ago'
+            : Math.round(age / 86400) + 'd ago';
+  return d.toLocaleString(undefined, { year: '2-digit', month: 'short', day: 'numeric',
+                                       hour: '2-digit', minute: '2-digit' }) + '  ·  ' + rel;
+};
 const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
 
 async function load() {
@@ -1277,7 +1351,7 @@ async function load() {
     // old text box, so the gallery still works during the backfill rather than showing broken images.
     const img = document.createElement('img');
     img.loading = 'lazy'; img.alt = '';
-    img.src = '/t/' + encodeURIComponent(v.name.replace(/\.mp4$/i, '.jpg'));
+    img.src = '/t/' + encodeURIComponent(v.name.replace(/\.mp4$/i, '.jpg')) + '?v=' + v.bytes;
     img.onerror = () => { img.remove(); ph.textContent = '▶ play'; };
     const cue = document.createElement('span'); cue.className = 'cue'; cue.textContent = '▶';
     ph.append(img, cue, pick);
@@ -1292,7 +1366,11 @@ async function load() {
     const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
     const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
     dl.href = src + '&dl=1'; dl.setAttribute('download', v.name);
-    bar.append(nm, sz, dl); c.appendChild(bar); grid.appendChild(c);
+    const ts = document.createElement('span'); ts.className = 'meta2';
+    ts.textContent = when(v.mtime) + (v.mtime ? '  ·  ' : '') + 'MP4';
+    bar.append(nm, sz, dl); c.appendChild(bar); c.appendChild(ts); grid.appendChild(c);
+    const t2 = document.createElement('div'); t2.className = 'ts'; t2.textContent = when(v.mtime);
+    bar.appendChild(t2);
   }
 }
 const selAllBtn = document.getElementById('selAll'), dlSelBtn = document.getElementById('dlSel');
@@ -1355,6 +1433,21 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
  .sz{color:var(--dim);font-size:11px;margin-left:auto;white-space:nowrap}
  .dl{color:var(--acc);font-size:12px;text-decoration:none}
  #msg{padding:26px 20px;color:var(--dim)}
+ /* three views, kept deliberately simple: icons / list / details */
+ .view-list #grid,.view-det #grid{display:block;padding:12px 20px}
+ .view-list .card,.view-det .card{display:flex;align-items:center;gap:12px;margin:0 0 8px;
+   border-radius:8px;padding:6px 10px}
+ .view-list .ph,.view-det .ph{width:64px;height:64px;aspect-ratio:auto;flex:0 0 64px;border-radius:6px}
+ .view-list .card img,.view-det .card img{width:64px;height:64px;aspect-ratio:auto}
+ .view-list .cue,.view-det .cue{font-size:16px}
+ .view-list .bar,.view-det .bar{border:0;padding:0;flex:1}
+ .view-det .meta2{color:var(--dim);font-size:11.5px;margin-left:12px;white-space:nowrap}
+ .view-icons .meta2{display:none}
+ .view-list .meta2{display:none}
+ .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+ .seg button{border:0;border-radius:0;padding:7px 11px;background:var(--card)}
+ .seg button.on{background:var(--acc);color:#06231f;font-weight:650}
+ .ts{color:var(--dim);font-size:11px}
  #lb{position:fixed;inset:0;background:rgba(0,0,0,.94);display:none;align-items:center;
    justify-content:center;z-index:20;cursor:zoom-out;padding:20px}
  #lb img{max-width:100%;max-height:100%;object-fit:contain}
@@ -1363,6 +1456,9 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
   <h1>Images</h1>
   <a class="btn" href="/">&larr; Bridge</a>
   <a class="btn" id="toGallery" href="#">&larr; Videos</a>
+  <span class="seg">
+    <button data-v="icons" class="on">Icons</button><button data-v="list">List</button><button data-v="det">Details</button>
+  </span>
   <button id="reload">Reload</button>
   <button id="dlAll">Download all</button>
   <span id="meta"></span>
@@ -1392,7 +1488,7 @@ async function load() {
   names = imgs.map(x => x.name);
   meta.textContent = imgs.length + ' images · agent seen ' + (d.agent_last_seen ?? '?') + 's ago';
   for (const v of imgs) {
-    const src = '/i/' + encodeURIComponent(v.name);
+    const src = '/i/' + encodeURIComponent(v.name) + '?v=' + v.bytes;
     const c = document.createElement('div'); c.className = 'card';
     const im = document.createElement('img');
     im.loading = 'lazy'; im.src = src; im.alt = v.name;
@@ -1402,7 +1498,10 @@ async function load() {
     const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
     const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
     dl.href = src + '&dl=1'; dl.setAttribute('download', v.name);
-    bar.append(nm, sz, dl); c.append(im, bar); grid.appendChild(c);
+    const ts = document.createElement('span'); ts.className = 'meta2';
+    ts.textContent = when(v.mtime) + (v.mtime ? '  ·  ' : '') + 'JPG 1:1';
+    const t2 = document.createElement('div'); t2.className = 'ts'; t2.textContent = when(v.mtime);
+    bar.append(nm, sz, dl, t2); c.append(im, bar, ts); grid.appendChild(c);
   }
 }
 
@@ -1425,6 +1524,19 @@ document.getElementById('dlAll').onclick = async (e) => {
 document.getElementById('reload').onclick = load;
 document.getElementById('toGallery').href = '/gallery';
 load();
+// Bob, 2026-08-08: "I want REALTIME UPDATES there ... my VA doesn't have updated data".
+// Poll every 20 s and only redraw when the set actually changed, so a scroll position is not
+// thrown away on every tick. Pauses while the tab is hidden.
+let lastSig = '';
+setInterval(async () => {
+  if (document.hidden) return;
+  try {
+    const r = await fetch('/api/images', { cache: 'no-store' });
+    const d = await r.json();
+    const sig = (d.images || []).map(x => x.name + ':' + x.bytes).join('|');
+    if (sig && sig !== lastSig) { lastSig = sig; load(); }
+  } catch (e) { /* transient, next tick retries */ }
+}, 20000);
 </script></body></html>`;
 
 const LOGIN_HTML = `<!doctype html><html lang="en"><head>
