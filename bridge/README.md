@@ -273,3 +273,48 @@ top of a size-sorted list today, but that is luck, not design.
 The v16 batch shipped with no posters because the backfill had already run. Every batch's processing
 job now generates its own thumbnails for anything missing, so a new batch can never again arrive
 without them. Verified: **92 videos, 92 thumbnails.**
+
+## ⭐ SESSION LOGIN — replaces the `#k=TOKEN` scheme (2026-08-08)
+
+Bob: *"I should be able to open the bridge properly without the token. Make the logins more secure
+and more better!! ... I'm trying to open /gallery, but it says: Add your admin key to the address as
+#k=YOUR_TOKEN. Well, I don't think this is the right way to do it, or no?"*
+
+He is right, and the old scheme was worse than it looked. A token in the URL fragment is readable by
+any script on the page, survives in browser history and in anything that logs a URL, and had to be
+pasted by hand on every device.
+
+**`/login`** takes the key once over HTTPS and issues a signed session cookie:
+- **HttpOnly** — page JavaScript cannot read or leak it
+- **Secure + SameSite=Strict** — never over http, never on a cross-site request
+- **the expiry is inside the HMAC**, so editing the cookie to extend it invalidates the signature
+- HMAC-SHA256 keyed with the admin secret — unforgeable without it; 14-day life
+- a **constant-time** password compare plus a deliberate ~1.2 s delay on a wrong key, so an online
+  guessing attack is impractical with no state to keep
+- `/logout` clears it; the header/`?k=` paths still work so curl and the queue scripts are unaffected
+
+`/gallery` and `/images` now **302 to `/login?next=…`** instead of printing an instruction, and the
+media routes authenticate from the cookie — which is why `<img src>` and `<video src>` no longer
+carry a token at all. **Verified: wrong key 401 after 1.3 s, correct key sets a Secure+HttpOnly
+cookie, and a 15 MB video streams with no token anywhere in the URL.**
+
+## AUTOMATIC THUMBNAILS
+Every batch's processing job already makes its own posters. Anything that arrives another way is now
+caught too: **`/api/gallery` compares the video list against the thumbnail manifest and enqueues a
+sweep when something is missing** — idempotent, and only when one is not already pending, so
+refreshing cannot flood the queue. The sweep also rewrites both manifests.
+
+## GALLERY: SELECT AND DOWNLOAD
+Checkbox on every card, **Select all** / **Clear selection**, and **Download N selected**.
+⚠ Downloads are **sequential with a 1.5 s gap** — a browser silently drops a burst of simultaneous
+downloads, and these files are 30-40 MB each.
+
+## /images FIT
+The square frame used `object-fit: cover`, which fills the box by cutting the overflow off — so a
+1:1 image was being cropped by its own 1:1 frame whenever the grid cell was not exactly square. Now
+`contain`, so the whole picture always shows.
+
+## ⚠ WRANGLER DEPLOYS TAKE ~5-10 s TO PROPAGATE
+Three separate times a route tested 404 immediately after `wrangler deploy` and 200 a few seconds
+later. **Wait before testing, or a working route looks broken and sends you debugging the wrong
+thing.**

@@ -37,6 +37,84 @@ function adminOK(req, env, url) {
   return !!t && !!env.ADMIN_TOKEN && t === env.ADMIN_TOKEN;
 }
 
+
+// The thumbnail sweep, run on the render machine. Idempotent: it only touches videos with no
+// poster, and it rewrites both manifests so the bridge never has to rely on the uploader's
+// 200-item size-capped listing.
+const THUMB_SWEEP = String.raw`
+$fm='D:\aifilm\tools\ffmpeg\bin\ffmpeg.exe'; if (-not (Test-Path $fm)) { $fm='ffmpeg' }
+$vid='D:\aifilm\out\videos'; $th='D:\aifilm\out\thumbs'; $st='D:\aifilm\out\stills'
+New-Item -ItemType Directory -Path $th -Force | Out-Null
+$made=0
+Get-ChildItem $vid -Filter *.mp4 | ForEach-Object {
+  $d = Join-Path $th ($_.BaseName + '.jpg')
+  if (-not (Test-Path $d)) {
+    & $fm -y -v error -ss 5 -i $_.FullName -frames:v 1 -vf "scale=540:-2" -q:v 4 $d
+    if ($LASTEXITCODE -eq 0) { $made++ }
+  }
+}
+$ti = Get-ChildItem $th -Filter *.jpg | ForEach-Object { @{ name = $_.Name; bytes = [int]$_.Length } }
+@{ thumbs = @($ti) } | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding UTF8 "$th\_index.json"
+if (Test-Path $st) {
+  $si = Get-ChildItem $st -Filter *.jpg | ForEach-Object { @{ name = $_.Name; bytes = [int]$_.Length } }
+  @{ stills = @($si) } | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding UTF8 "$st\_index.json"
+}
+"thumbs made=$made total=" + @($ti).Count
+`;
+
+// ── SESSION AUTH ────────────────────────────────────────────────────────────
+// Bob, 2026-08-08: "I should be able to open the bridge properly without the token. Make the logins
+// more secure and more better!! ... it says: Add your admin key to the address as #k=YOUR_TOKEN.
+// Well, I don't think this is the right way to do it, or no?"
+//
+// He is right, and the old scheme was worse than it looked. A token in the URL fragment is readable
+// by any script on the page, survives in browser history and in anything that logs a URL, and had to
+// readable by any script on the page, survives in browser history and in anything that logs a
+// URL, and had to be pasted by hand on every device. It is replaced by a signed session cookie:
+//   * the secret is POSTed once over HTTPS and never appears in a URL again
+//   * the cookie is HttpOnly, so page JavaScript cannot read or leak it
+//   * Secure + SameSite=Strict, so it never travels over http and never rides a cross-site request
+//   * it carries an expiry INSIDE the signature, so it cannot be extended by editing the cookie
+//   * it is an HMAC over the expiry keyed with the admin secret — unforgeable without that secret
+// The old ?k= / x-admin-token paths still work, so curl, the queue scripts and existing bookmarks
+// keep functioning.
+const SESSION_HOURS = 24 * 14;
+
+function b64url(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function signSession(exp, env) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(env.ADMIN_TOKEN),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("afs-session|" + exp));
+  return exp + "." + b64url(sig);
+}
+
+async function validSession(request, env) {
+  const cookie = request.headers.get("cookie") || "";
+  const m = /(?:^|;\s*)afs_session=([^;]+)/.exec(cookie);
+  if (!m) return false;
+  const raw = decodeURIComponent(m[1]);
+  const dot = raw.indexOf(".");
+  if (dot < 1) return false;
+  const exp = raw.slice(0, dot);
+  if (!/^\d+$/.test(exp) || Number(exp) < now()) return false;
+  const expected = await signSession(exp, env);
+  // constant-time-ish compare: same length, no early return on first difference
+  if (expected.length !== raw.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ raw.charCodeAt(i);
+  return diff === 0;
+}
+
+// Every protected route goes through this: a valid session cookie OR the legacy token.
+async function authed(request, env, url) {
+  return (await validSession(request, env)) || adminOK(request, env, url);
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -397,7 +475,7 @@ export default {
     // this account (API returns 10042 "Please enable R2 through the Cloudflare Dashboard"), which
     // needs a dashboard click. This design needs nothing enabled and no card on file.
     if (p === "/api/gallery") {
-      if (!adminOK(request, env, url)) return json({ error: "forbidden" }, 403);
+      if (!(await authed(request, env, url))) return json({ error: "forbidden" }, 403);
       const row = await env.DB.prepare(
         `SELECT inbox_url, last_seen FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
           ORDER BY last_seen DESC LIMIT 1`).first();
@@ -420,7 +498,29 @@ export default {
         .map((x) => ({ path: x.path, name: x.path.replace(/^videos\//i, ""), bytes: x.bytes }))
         .map((x) => ({ ...x, n: parseInt((x.name.match(/_(\d{4})\.mp4$/) || [0, 0])[1], 10) }))
         .sort((a, b) => b.n - a.n);   // newest library number first
-      return json({ videos, agent_last_seen: now() - row.last_seen });
+      // self-heal: enqueue a thumbnail sweep if anything is missing a poster
+      let sweep = null;
+      try {
+        const man = await fetch(row.inbox_url + "/get/thumbs/_index.json?t=" +
+                                encodeURIComponent(env.UPLOAD_TOKEN), { cf: { cacheTtl: 30 } });
+        const have = man.ok ? new Set(((await man.json()).thumbs || []).map((x) => x.name)) : null;
+        const missing = have
+          ? videos.filter((v) => !have.has(v.name.replace(/\.mp4$/i, ".jpg"))).length
+          : null;
+        if (missing === null || missing > 0) {
+          const pending = await env.DB.prepare(
+            `SELECT id FROM jobs WHERE label='thumbs-auto' AND status IN ('queued','running') LIMIT 1`
+          ).first();
+          if (!pending) {
+            await env.DB.prepare(
+              `INSERT INTO jobs (label, kind, command, timeout_s, status, created_at)
+               VALUES ('thumbs-auto','shell',?1,1800,'queued',?2)`
+            ).bind(THUMB_SWEEP, now()).run();
+            sweep = "enqueued";
+          } else { sweep = "already queued"; }
+        }
+      } catch (e) { sweep = "check failed: " + String(e).slice(0, 80); }
+      return json({ videos, agent_last_seen: now() - row.last_seen, thumb_sweep: sweep });
     }
 
     // Stream one video. Range-aware so the scrub bar works, and edge-cached so the Beast is hit once.
@@ -430,8 +530,7 @@ export default {
     // Worker memory ceiling. It streams instead, and lets the Cache API serve 206s from the stored
     // copy, which is both safer and faster.
     if (p.startsWith("/v/")) {
-      const k = url.searchParams.get("k") || "";
-      if (!env.ADMIN_TOKEN || k !== env.ADMIN_TOKEN) return new Response("forbidden", { status: 403 });
+      if (!(await authed(request, env, url))) return new Response("forbidden", { status: 403 });
       const name = decodeURIComponent(p.slice(3));
       if (!/^[A-Za-z0-9._-]+\.mp4$/.test(name)) return new Response("bad name", { status: 400 });
 
@@ -481,8 +580,7 @@ export default {
     // touched once per thumbnail, everything after is served from Cloudflare. A thumb is ~30 KB, so
     // a full grid of 72 costs about 2 MB once and nothing thereafter.
     if (p.startsWith("/t/")) {
-      const k = url.searchParams.get("k") || "";
-      if (!env.ADMIN_TOKEN || k !== env.ADMIN_TOKEN) return new Response("forbidden", { status: 403 });
+      if (!(await authed(request, env, url))) return new Response("forbidden", { status: 403 });
       const name = decodeURIComponent(p.slice(3));
       if (!/^[A-Za-z0-9._-]+\.jpg$/.test(name)) return new Response("bad name", { status: 400 });
       const clean = new URL("/t/" + encodeURIComponent(name), url.origin).toString();
@@ -507,6 +605,61 @@ export default {
     }
 
 
+
+    // ---------------------------------------------------------------- auth
+    if (p === "/login" && request.method === "GET") {
+      if (await validSession(request, env)) {
+        return new Response(null, { status: 302, headers: { location: "/", "cache-control": "no-store" } });
+      }
+      return new Response(LOGIN_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+
+    if (p === "/login" && request.method === "POST") {
+      const form = await request.formData();
+      const pw = String(form.get("password") || "");
+      const nextUrl = String(form.get("next") || "/");
+      // Compare in constant time so a wrong password cannot be narrowed down by timing.
+      const want = env.ADMIN_TOKEN || "";
+      let diff = pw.length === want.length ? 0 : 1;
+      for (let i = 0; i < Math.max(pw.length, want.length); i++) {
+        diff |= (pw.charCodeAt(i) || 0) ^ (want.charCodeAt(i) || 0);
+      }
+      if (diff !== 0 || !want) {
+        // A deliberate delay: makes an online guessing attack impractical without any state to keep.
+        await new Promise((r) => setTimeout(r, 1200));
+        return new Response(LOGIN_HTML.replace("<!--ERR-->",
+          '<p class="err">That is not the key. Try again.</p>'), {
+          status: 401,
+          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        });
+      }
+      const exp = now() + SESSION_HOURS * 3600;
+      const token = await signSession(exp, env);
+      const safeNext = nextUrl.startsWith("/") && !nextUrl.startsWith("//") ? nextUrl : "/";
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: safeNext,
+          "cache-control": "no-store",
+          "set-cookie": `afs_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; ` +
+                        `SameSite=Strict; Max-Age=${SESSION_HOURS * 3600}`,
+        },
+      });
+    }
+
+    if (p === "/logout") {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: "/login",
+          "cache-control": "no-store",
+          "set-cookie": "afs_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
+        },
+      });
+    }
+
     // ================================================================ IMAGES
     // Bob, 2026-08-08: "I want you to put the image on the Bridge too. And they should be on
     // another page like /images and gallery on /gallery ... the images must also be properly
@@ -517,7 +670,7 @@ export default {
     // in D:\aifilm\out\stills, which is a different folder from out\video (ComfyUI masters) and
     // out\videos (the numbered library) — see the still-pipeline notes.
     if (p === "/api/images") {
-      if (!adminOK(request, env, url)) return json({ error: "forbidden" }, 403);
+      if (!(await authed(request, env, url))) return json({ error: "forbidden" }, 403);
       const row = await env.DB.prepare(
         `SELECT inbox_url, last_seen FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
           ORDER BY last_seen DESC LIMIT 1`).first();
@@ -558,8 +711,7 @@ export default {
     }
 
     if (p.startsWith("/i/")) {
-      const k = url.searchParams.get("k") || "";
-      if (!env.ADMIN_TOKEN || k !== env.ADMIN_TOKEN) return new Response("forbidden", { status: 403 });
+      if (!(await authed(request, env, url))) return new Response("forbidden", { status: 403 });
       const name = decodeURIComponent(p.slice(3));
       if (!/^[A-Za-z0-9._-]+\.jpg$/.test(name)) return new Response("bad name", { status: 400 });
       const clean = new URL("/i/" + encodeURIComponent(name), url.origin).toString();
@@ -592,12 +744,20 @@ export default {
     }
 
     if (p === "/images") {
+      if (!(await authed(request, env, url))) {
+        return new Response(null, { status: 302, headers: {
+          location: "/login?next=" + encodeURIComponent(p), "cache-control": "no-store" } });
+      }
       return new Response(IMAGES_HTML, {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });
     }
 
     if (p === "/gallery") {
+      if (!(await authed(request, env, url))) {
+        return new Response(null, { status: 302, headers: {
+          location: "/login?next=" + encodeURIComponent(p), "cache-control": "no-store" } });
+      }
       return new Response(GALLERY_HTML, {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });
@@ -785,7 +945,7 @@ a{color:var(--steel)}
     <button class="ghost" onclick="openImages()">Images</button>
     <button class="ghost" id="themeBtn" onclick="toggleTheme()">Dark</button>
     <button class="ghost" id="refreshBtn" onclick="manualRefresh()">Refresh</button>
-    <button class="ghost" onclick="localStorage.removeItem('afs_k');location.reload()">Lock</button>
+    <a class="ghost" href="/logout" style="text-decoration:none;display:inline-block">Sign out</a>
   </div>
 </header>
 
@@ -841,12 +1001,12 @@ function applyTheme(t){document.documentElement.setAttribute('data-theme',t);
   const b=document.getElementById('themeBtn'); if(b)b.textContent=(t==='dark'?'Light':'Dark')}
 function openImages(){
   const k = localStorage.getItem('afs_k') || '';
-  location.href = '/images#k=' + encodeURIComponent(k);
+  location.href = '/images';
 }
 
 function openGallery(){
   const k = localStorage.getItem('afs_k') || '';
-  location.href = '/gallery#k=' + encodeURIComponent(k);
+  location.href = '/gallery';
 }
 
 function toggleTheme(){applyTheme((localStorage.getItem('afs_theme')||'light')==='light'?'dark':'light')}
@@ -854,6 +1014,8 @@ applyTheme(localStorage.getItem('afs_theme')||'light');
 const K=()=>localStorage.getItem('afs_k')||'';
 const H=()=>({'x-admin-token':K(),'content-type':'application/json'});
 async function api(p,opt={}){const r=await fetch(p,{...opt,headers:H()});if(!r.ok)throw new Error(p+' → '+r.status);return r.json()}
+// A signed session cookie is enough on its own — probe it once and unlock without any prompt.
+fetch('/api/agents').then(r=>{if(r.ok){show()}}).catch(()=>{});
 function unlock(){const v=document.getElementById('tok').value.trim();if(!v)return;localStorage.setItem('afs_k',v);
   fetch('/api/agents',{headers:{'x-admin-token':v}}).then(r=>{if(r.ok){show()}else{document.getElementById('gerr').textContent='rejected';localStorage.removeItem('afs_k')}})}
 function show(){document.getElementById('gate').style.display='none';document.getElementById('app').style.display='';load();pollLive();setInterval(load,25000);setInterval(pollLive,2000)}
@@ -1068,12 +1230,17 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
  .ph .cue{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
    font-size:34px;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.75);opacity:.85;pointer-events:none}
  .ph:hover .cue{opacity:1}
+ .pick{position:absolute;top:8px;left:8px;z-index:2;width:22px;height:22px;cursor:pointer;
+   accent-color:var(--acc)}
+ .card.sel{outline:2px solid var(--acc);outline-offset:-2px}
 </style></head><body>
 <header>
   <h1>Gallery</h1>
   <a class="btn" href="/">&larr; Bridge</a>
   <a class="btn" id="toImages" href="#">Images &rarr;</a>
   <button id="reload">Reload</button>
+  <button id="selAll">Select all</button>
+  <button id="dlSel" disabled>Download selected</button>
   <span id="meta"></span>
 </header>
 <div id="msg">Loading…</div>
@@ -1081,17 +1248,15 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
 <script>
 // The admin token travels in the URL fragment (#k=...) so it is never sent to the server as part of
 // the path and never lands in a server log. Same pattern the inbox page uses.
-const k = new URLSearchParams(location.hash.slice(1)).get('k') || '';
 const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
       meta = document.getElementById('meta');
 const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
 
 async function load() {
-  if (!k) { msg.textContent = 'Add your admin key to the address as #k=YOUR_TOKEN'; return; }
   msg.textContent = 'Loading…'; grid.innerHTML = '';
   let d;
   try {
-    const r = await fetch('/api/gallery', { headers: { 'x-admin-token': k } });
+    const r = await fetch('/api/gallery');
     d = await r.json();
   } catch (e) { msg.textContent = 'Could not reach the bridge: ' + e; return; }
   if (d.error && !(d.videos||[]).length) { msg.textContent = d.error; return; }
@@ -1103,16 +1268,19 @@ async function load() {
   // pulling their first bytes through the tunnel at once and make the page feel slow.
   for (const v of vids) {
     const c = document.createElement('div'); c.className = 'card';
-    const src = '/v/' + encodeURIComponent(v.name) + '?k=' + encodeURIComponent(k);
+    const src = '/v/' + encodeURIComponent(v.name);
+    const pick = document.createElement('input');
+    pick.type = 'checkbox'; pick.className = 'pick'; pick.dataset.name = v.name;
+    pick.onclick = (ev) => { ev.stopPropagation(); c.classList.toggle('sel', pick.checked); sync(); };
     const ph = document.createElement('div'); ph.className = 'ph';
     // Poster frame. If the thumb has not been generated yet the img errors and we fall back to the
     // old text box, so the gallery still works during the backfill rather than showing broken images.
     const img = document.createElement('img');
     img.loading = 'lazy'; img.alt = '';
-    img.src = '/t/' + encodeURIComponent(v.name.replace(/\.mp4$/i, '.jpg')) + '?k=' + encodeURIComponent(k);
+    img.src = '/t/' + encodeURIComponent(v.name.replace(/\.mp4$/i, '.jpg'));
     img.onerror = () => { img.remove(); ph.textContent = '▶ play'; };
     const cue = document.createElement('span'); cue.className = 'cue'; cue.textContent = '▶';
-    ph.append(img, cue);
+    ph.append(img, cue, pick);
     ph.onclick = () => {
       const el = document.createElement('video');
       el.controls = true; el.preload = 'metadata'; el.src = src; el.autoplay = true;
@@ -1127,8 +1295,40 @@ async function load() {
     bar.append(nm, sz, dl); c.appendChild(bar); grid.appendChild(c);
   }
 }
+const selAllBtn = document.getElementById('selAll'), dlSelBtn = document.getElementById('dlSel');
+
+function picks() { return [...document.querySelectorAll('.pick')]; }
+function chosen() { return picks().filter(p => p.checked).map(p => p.dataset.name); }
+function sync() {
+  const n = chosen().length;
+  dlSelBtn.disabled = n === 0;
+  dlSelBtn.textContent = n ? 'Download ' + n + ' selected' : 'Download selected';
+  selAllBtn.textContent = (n && n === picks().length) ? 'Clear selection' : 'Select all';
+}
+selAllBtn.onclick = () => {
+  const all = picks(), on = chosen().length !== all.length;
+  all.forEach(p => { p.checked = on; p.closest('.card').classList.toggle('sel', on); });
+  sync();
+};
+// ⚠ Sequential with a gap. A browser silently drops a burst of simultaneous downloads, so firing
+// 30 videos at once quietly loses most of them. Videos are 30-40 MB each, so the gap is longer
+// than the images page uses.
+dlSelBtn.onclick = async () => {
+  const names = chosen();
+  if (!names.length) return;
+  dlSelBtn.disabled = true;
+  for (let i = 0; i < names.length; i++) {
+    dlSelBtn.textContent = 'Downloading ' + (i + 1) + '/' + names.length;
+    const a = document.createElement('a');
+    a.href = '/v/' + encodeURIComponent(names[i]) + '?dl=1';
+    a.download = names[i];
+    document.body.appendChild(a); a.click(); a.remove();
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  sync(); dlSelBtn.disabled = false;
+};
 document.getElementById('reload').onclick = load;
-document.getElementById('toImages').href = '/images#k=' + encodeURIComponent(k);
+document.getElementById('toImages').href = '/images';
 load();
 </script></body></html>`;
 
@@ -1148,7 +1348,7 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
  #meta{color:var(--dim);font-size:13px;margin-left:auto}
  #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;padding:20px}
  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
- .card img{width:100%;aspect-ratio:1/1;object-fit:cover;display:block;background:#000;cursor:zoom-in}
+ .card img{width:100%;aspect-ratio:1/1;object-fit:contain;display:block;background:#05070a;cursor:zoom-in}
  .bar{padding:8px 10px;display:flex;align-items:center;gap:8px;border-top:1px solid var(--line)}
  .nm{font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;
    text-overflow:ellipsis;white-space:nowrap}
@@ -1171,7 +1371,6 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
 <div id="grid"></div>
 <div id="lb"><img alt=""></div>
 <script>
-const k = new URLSearchParams(location.hash.slice(1)).get('k') || '';
 const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
       meta = document.getElementById('meta'), lb = document.getElementById('lb');
 const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
@@ -1180,11 +1379,10 @@ let names = [];
 lb.onclick = () => { lb.style.display = 'none'; lb.querySelector('img').src = ''; };
 
 async function load() {
-  if (!k) { msg.textContent = 'Add your admin key to the address as #k=YOUR_TOKEN'; return; }
   msg.textContent = 'Loading…'; grid.innerHTML = '';
   let d;
   try {
-    const r = await fetch('/api/images', { headers: { 'x-admin-token': k } });
+    const r = await fetch('/api/images');
     d = await r.json();
   } catch (e) { msg.textContent = 'Could not reach the bridge: ' + e; return; }
   if (d.error && !(d.images||[]).length) { msg.textContent = d.error; return; }
@@ -1194,7 +1392,7 @@ async function load() {
   names = imgs.map(x => x.name);
   meta.textContent = imgs.length + ' images · agent seen ' + (d.agent_last_seen ?? '?') + 's ago';
   for (const v of imgs) {
-    const src = '/i/' + encodeURIComponent(v.name) + '?k=' + encodeURIComponent(k);
+    const src = '/i/' + encodeURIComponent(v.name);
     const c = document.createElement('div'); c.className = 'card';
     const im = document.createElement('img');
     im.loading = 'lazy'; im.src = src; im.alt = v.name;
@@ -1217,7 +1415,7 @@ document.getElementById('dlAll').onclick = async (e) => {
   for (let i = 0; i < names.length; i++) {
     btn.textContent = 'Downloading ' + (i+1) + '/' + names.length;
     const a = document.createElement('a');
-    a.href = '/i/' + encodeURIComponent(names[i]) + '?k=' + encodeURIComponent(k) + '&dl=1';
+    a.href = '/i/' + encodeURIComponent(names[i]) + '' + '&dl=1';
     a.download = names[i];
     document.body.appendChild(a); a.click(); a.remove();
     await new Promise(r => setTimeout(r, 700));
@@ -1225,6 +1423,47 @@ document.getElementById('dlAll').onclick = async (e) => {
   btn.textContent = 'Download all'; btn.disabled = false;
 };
 document.getElementById('reload').onclick = load;
-document.getElementById('toGallery').href = '/gallery#k=' + encodeURIComponent(k);
+document.getElementById('toGallery').href = '/gallery';
 load();
 </script></body></html>`;
+
+const LOGIN_HTML = `<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Sign in — AI Film Bridge</title>
+<style>
+ :root{--bg:#0b0d10;--card:#14181d;--line:#232a32;--ink:#e8edf2;--dim:#8b97a6;--acc:#5eead4}
+ *{box-sizing:border-box}
+ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+   background:radial-gradient(1200px 600px at 50% -10%,#16203a 0%,var(--bg) 60%);
+   color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+ .box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:34px 30px;
+   width:min(400px,92vw);box-shadow:0 24px 60px rgba(0,0,0,.5)}
+ h1{margin:0 0 4px;font-size:20px;letter-spacing:-.02em}
+ .sub{color:var(--dim);font-size:13px;margin:0 0 22px}
+ label{display:block;font-size:12px;color:var(--dim);margin:0 0 7px}
+ input{width:100%;background:#0e1216;border:1px solid var(--line);border-radius:10px;
+   padding:12px 13px;color:var(--ink);font-size:15px}
+ input:focus{outline:none;border-color:var(--acc)}
+ button{width:100%;margin-top:16px;background:var(--acc);color:#06231f;border:0;border-radius:10px;
+   padding:12px;font-size:15px;font-weight:650;cursor:pointer}
+ button:hover{filter:brightness(1.08)}
+ .err{color:#fca5a5;font-size:13px;margin:14px 0 0}
+ .note{color:var(--dim);font-size:11.5px;margin:18px 0 0;line-height:1.5}
+</style></head><body>
+<form class="box" method="POST" action="/login">
+  <h1>AI Film Bridge</h1>
+  <p class="sub">Sign in to reach the videos and images.</p>
+  <label for="pw">Access key</label>
+  <input id="pw" name="password" type="password" autocomplete="current-password" autofocus required>
+  <input type="hidden" name="next" id="next" value="/">
+  <button type="submit">Sign in</button>
+  <!--ERR-->
+  <p class="note">Stays signed in on this device for 14 days. The key is never put in the address
+  bar and is never readable by the page itself.</p>
+</form>
+<script>
+  // carry the page the user was actually trying to reach through the login
+  const q = new URLSearchParams(location.search).get('next');
+  if (q && q.startsWith('/') && !q.startsWith('//')) document.getElementById('next').value = q;
+</script>
+</body></html>`;
