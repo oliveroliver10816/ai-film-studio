@@ -723,6 +723,38 @@ export default {
                      source: viaManifest ? "manifest" : "capped-listing (may be incomplete)" });
     }
 
+    // 420px preview for the images grid. Same edge-cache shape as /i/, but a fraction of the bytes.
+    if (p.startsWith("/is/")) {
+      if (!(await authed(request, env, url))) return new Response("forbidden", { status: 403 });
+      const name = decodeURIComponent(p.slice(4));
+      if (!/^[A-Za-z0-9._-]+\.jpg$/.test(name)) return new Response("bad name", { status: 400 });
+      const ver = url.searchParams.get("v") || "";
+      const clean = new URL("/is/" + encodeURIComponent(name) + (ver ? "?v=" + ver : ""), url.origin).toString();
+      const cache = caches.default;
+      const hit = await cache.match(new Request(clean));
+      if (hit) return hit;
+      const row = await env.DB.prepare(
+        `SELECT inbox_url FROM agents WHERE inbox_url IS NOT NULL AND inbox_url != ''
+          ORDER BY last_seen DESC LIMIT 1`).first();
+      if (!row || !row.inbox_url) return new Response("offline", { status: 503 });
+      const origin = await fetch(row.inbox_url + "/get/sthumbs/" + encodeURIComponent(name) +
+                                "?t=" + encodeURIComponent(env.UPLOAD_TOKEN));
+      // A preview may not exist yet for an image rendered since the last sweep. Serve the FULL
+      // file for that one card rather than redirecting — a redirect can still land on a 404 and
+      // show a broken tile, and a broken tile reads as "the bridge is down".
+      if (!origin.ok) {
+        const full = await fetch(row.inbox_url + "/get/stills/" + encodeURIComponent(name) +
+                                 "?t=" + encodeURIComponent(env.UPLOAD_TOKEN));
+        if (!full.ok) return new Response("not found", { status: 404, headers: { "cache-control": "no-store" } });
+        return new Response(full.body, { headers: { "content-type": "image/jpeg",
+                                                    "cache-control": "public, max-age=30" } });
+      }
+      const resp = new Response(origin.body, { headers: { "content-type": "image/jpeg",
+        "cache-control": ver ? "public, max-age=31536000, immutable" : "public, max-age=30" } });
+      if (ver) ctx.waitUntil(cache.put(new Request(clean), resp.clone()));
+      return resp;
+    }
+
     if (p.startsWith("/i/")) {
       if (!(await authed(request, env, url))) return new Response("forbidden", { status: 403 });
       const name = decodeURIComponent(p.slice(3));
@@ -1305,25 +1337,6 @@ const when = (t) => {
   return d.toLocaleString(undefined, { year: '2-digit', month: 'short', day: 'numeric',
                                        hour: '2-digit', minute: '2-digit' }) + '  ·  ' + rel;
 };
-
-// ── views: Icons / List / Details. Kept to three, no persistence gimmicks beyond remembering
-// the last choice, because Bob asked for simple and direct.
-function setView(v) {
-  document.body.className = 'view-' + v;
-  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
-  try { localStorage.setItem('afs_view', v); } catch (e) {}
-}
-document.querySelectorAll('.seg button').forEach(b => b.onclick = () => setView(b.dataset.v));
-setView((() => { try { return localStorage.getItem('afs_view') || 'icons'; } catch (e) { return 'icons'; } })());
-const when = (t) => {
-  if (!t) return '';
-  const d = new Date(t * 1000), now = Date.now() / 1000, age = now - t;
-  const rel = age < 3600 ? Math.round(age / 60) + 'm ago'
-            : age < 86400 ? Math.round(age / 3600) + 'h ago'
-            : Math.round(age / 86400) + 'd ago';
-  return d.toLocaleString(undefined, { year: '2-digit', month: 'short', day: 'numeric',
-                                       hour: '2-digit', minute: '2-digit' }) + '  ·  ' + rel;
-};
 const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
 
 async function load() {
@@ -1365,7 +1378,7 @@ async function load() {
     const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = v.name;
     const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
     const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
-    dl.href = src + '&dl=1'; dl.setAttribute('download', v.name);
+    dl.href = src + (src.includes('?') ? '&' : '?') + 'dl=1'; dl.setAttribute('download', v.name);
     const ts = document.createElement('span'); ts.className = 'meta2';
     ts.textContent = when(v.mtime) + (v.mtime ? '  ·  ' : '') + 'MP4';
     bar.append(nm, sz, dl); c.appendChild(bar); c.appendChild(ts); grid.appendChild(c);
@@ -1469,6 +1482,25 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
 <script>
 const grid = document.getElementById('grid'), msg = document.getElementById('msg'),
       meta = document.getElementById('meta'), lb = document.getElementById('lb');
+
+// ── views: Icons / List / Details. Kept to three, no persistence gimmicks beyond remembering
+// the last choice, because Bob asked for simple and direct.
+function setView(v) {
+  document.body.className = 'view-' + v;
+  document.querySelectorAll('.seg button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  try { localStorage.setItem('afs_view', v); } catch (e) {}
+}
+document.querySelectorAll('.seg button').forEach(b => b.onclick = () => setView(b.dataset.v));
+setView((() => { try { return localStorage.getItem('afs_view') || 'icons'; } catch (e) { return 'icons'; } })());
+const when = (t) => {
+  if (!t) return '';
+  const d = new Date(t * 1000), now = Date.now() / 1000, age = now - t;
+  const rel = age < 3600 ? Math.round(age / 60) + 'm ago'
+            : age < 86400 ? Math.round(age / 3600) + 'h ago'
+            : Math.round(age / 86400) + 'd ago';
+  return d.toLocaleString(undefined, { year: '2-digit', month: 'short', day: 'numeric',
+                                       hour: '2-digit', minute: '2-digit' }) + '  ·  ' + rel;
+};
 const kb = (n) => n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.round(n/1024)+' KB';
 let names = [];
 
@@ -1489,15 +1521,16 @@ async function load() {
   meta.textContent = imgs.length + ' images · agent seen ' + (d.agent_last_seen ?? '?') + 's ago';
   for (const v of imgs) {
     const src = '/i/' + encodeURIComponent(v.name) + '?v=' + v.bytes;
+    const prev = '/is/' + encodeURIComponent(v.name) + '?v=' + v.bytes;
     const c = document.createElement('div'); c.className = 'card';
     const im = document.createElement('img');
-    im.loading = 'lazy'; im.src = src; im.alt = v.name;
+    im.loading = 'lazy'; im.src = prev; im.alt = v.name;
     im.onclick = () => { lb.querySelector('img').src = src; lb.style.display = 'flex'; };
     const bar = document.createElement('div'); bar.className = 'bar';
     const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = v.name;
     const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = kb(v.bytes);
     const dl = document.createElement('a'); dl.className = 'dl'; dl.textContent = 'download';
-    dl.href = src + '&dl=1'; dl.setAttribute('download', v.name);
+    dl.href = src + (src.includes('?') ? '&' : '?') + 'dl=1'; dl.setAttribute('download', v.name);
     const ts = document.createElement('span'); ts.className = 'meta2';
     ts.textContent = when(v.mtime) + (v.mtime ? '  ·  ' : '') + 'JPG 1:1';
     const t2 = document.createElement('div'); t2.className = 'ts'; t2.textContent = when(v.mtime);
