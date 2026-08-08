@@ -1273,6 +1273,12 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
  .seg button{border:0;border-radius:0;padding:6px 11px;background:transparent;color:var(--dim)}
  .seg button.on{background:var(--acc);color:#06231f;font-weight:650}
  .seg button+button{border-left:1px solid var(--line)}
+ .srt{display:inline-flex;align-items:center;gap:6px;color:var(--dim);font-size:12.5px}
+ .srt select{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:7px;
+   padding:6px 8px;font-size:13px;font-family:inherit}
+ .srt button{padding:6px 9px;min-width:32px}
+ .dl{color:var(--dim);font-size:15px;text-decoration:none;line-height:1;padding:2px 4px;border-radius:5px}
+ .dl:hover{color:var(--acc);background:#1b2228}
  .card{background:var(--card);border:1px solid var(--line);position:relative;cursor:pointer}
  .card:hover{border-color:#31424e}
  .card.sel{background:var(--sel);border-color:var(--acc)}
@@ -1285,8 +1291,6 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
  .card:hover .pick,.card.sel .pick,body.anysel .pick{opacity:1}
  .name{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
    font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
- .dl{color:var(--acc);font-size:12px;text-decoration:none;white-space:nowrap}
- .dl:hover{text-decoration:underline}
  body.v-icons #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
    gap:14px;padding:18px}
  body.v-icons .card{border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
@@ -1296,6 +1300,7 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
  body.v-icons .name{display:block;margin-bottom:3px}
  body.v-icons .sub{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:11px}
  body.v-icons .sub .dl{margin-left:auto}
+ body.v-icons .col-size{margin-left:auto}
  body.v-icons .col-date{display:none}
  body.v-icons #head{display:none}
  body.v-list #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));
@@ -1309,12 +1314,20 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
  body.v-list .info{min-width:0;flex:1}
  body.v-list .sub{display:none}
  body.v-list #head{display:none}
+ /* ONE column definition, shared by the header and every row, so they cannot drift */
+ body.v-det{--cols:22px 34px minmax(0,1fr) 168px 62px 92px 108px}
  body.v-det #head{display:grid;position:sticky;top:52px;z-index:10;background:var(--bg);
-   grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;align-items:center;
+   grid-template-columns:var(--cols);gap:10px;align-items:center;
    padding:9px 26px;color:var(--dim);font-size:11px;font-weight:600;letter-spacing:.04em;
    text-transform:uppercase;border-bottom:1px solid var(--line)}
+ body.v-det #head span{cursor:pointer;user-select:none;display:flex;align-items:center;gap:4px}
+ body.v-det #head span.nosort{cursor:default}
+ body.v-det #head span:not(.nosort):hover{color:var(--ink)}
+ body.v-det #head .arrow{font-size:9px;opacity:0}
+ body.v-det #head span.act .arrow{opacity:1}
+ body.v-det #head span.act{color:var(--acc)}
  body.v-det #grid{display:block;padding:0 18px 24px}
- body.v-det .card{display:grid;grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;
+ body.v-det .card{display:grid;grid-template-columns:var(--cols);gap:10px;
    align-items:center;padding:5px 8px;border:0;border-bottom:1px solid #1a2027;background:transparent}
  body.v-det .card:hover{background:var(--card2)}
  body.v-det .card.sel{background:var(--sel)}
@@ -1338,13 +1351,14 @@ const GALLERY_HTML = `<!doctype html><html lang="en"><head>
   <a class="btn" href="/">Bridge</a>
   <a class="btn" href="/images">Images</a>
   <span class="seg"><button data-v="icons" class="on">Large icons</button><button data-v="list">List</button><button data-v="det">Details</button></span>
+  <label class="srt">Sort    <select id="sortBy"><option value="date">Date</option><option value="name">Name</option><option value="size">Size</option><option value="type">Type</option></select>    <button id="sortDir" title="Ascending / descending">&#8595;</button>  </label>
   <button id="reload">Reload</button>
   <button id="selAll">Select all</button>
   <button id="dlSel" disabled>Download selected</button>
   <span id="meta"></span>
 </header>
 <div id="msg">Loading…</div>
-<div id="head"><span></span><span></span><span>Name</span><span>Date modified</span><span>Type</span><span></span><span style="text-align:right">Size</span></div>
+<div id="head"><span class="nosort"></span><span class="nosort"></span><span data-s="name">Name<i class="arrow"></i></span><span data-s="date">Date modified<i class="arrow"></i></span><span data-s="type">Type<i class="arrow"></i></span><span class="nosort"></span><span data-s="size" style="justify-content:flex-end">Size<i class="arrow"></i></span></div>
 <div id="grid"></div>
 <div id="lb"><button id="lbx">&times;</button><div class="slot"></div></div>
 <script>
@@ -1364,6 +1378,35 @@ function setView(v){
   try{localStorage.setItem('afs_view',v);}catch(e){} }
 document.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>setView(b.dataset.v));
 setView((()=>{try{return localStorage.getItem('afs_view')||'icons';}catch(e){return 'icons';}})());
+let ITEMS=[], SORT={by:'date',dir:-1};
+function applySort(){
+  const by=SORT.by,d=SORT.dir;
+  const key=(x)=> by==='name'?x.name.toLowerCase()
+                 : by==='size'?x.bytes
+                 : by==='type'?(x.name.split('.').pop()||'')
+                 : (x.mtime||0);
+  return [...ITEMS].sort((a,b)=>{const A=key(a),B=key(b);
+    return (A<B?-1:A>B?1:0)*d || (a.name<b.name?-1:1); });
+}
+function markHead(){
+  document.querySelectorAll('#head span[data-s]').forEach(h=>{
+    const on=h.dataset.s===SORT.by;
+    h.classList.toggle('act',on);
+    h.querySelector('.arrow').textContent = SORT.dir<0?'\u25BC':'\u25B2'; });
+  const b=document.getElementById('sortDir'); if(b) b.innerHTML=SORT.dir<0?'&#8595;':'&#8593;';
+  const sel=document.getElementById('sortBy'); if(sel) sel.value=SORT.by;
+  try{localStorage.setItem('afs_sort',JSON.stringify(SORT));}catch(e){}
+}
+function setSort(by,dir){
+  SORT.by=by; SORT.dir=dir!==undefined?dir:(SORT.by===by?-SORT.dir:-1);
+  markHead(); draw();
+}
+try{const sv=JSON.parse(localStorage.getItem('afs_sort')||'null'); if(sv&&sv.by)SORT=sv;}catch(e){}
+const _sb=document.getElementById('sortBy'), _sd=document.getElementById('sortDir');
+if(_sb) _sb.onchange=(e)=>setSort(e.target.value,SORT.dir);
+if(_sd) _sd.onclick=()=>{SORT.dir=-SORT.dir;markHead();draw();};
+document.querySelectorAll('#head span[data-s]').forEach(h=>
+  h.onclick=()=>setSort(h.dataset.s, h.dataset.s===SORT.by?-SORT.dir:-1));
 function picks(){return [...document.querySelectorAll('.pick')];}
 function chosen(){return picks().filter(p=>p.checked).map(p=>p.dataset.name);}
 function sync(){
@@ -1402,10 +1445,11 @@ function card(v,opts){
   const dt=document.createElement('span');dt.className='col-date';dt.textContent=when(v.mtime);
   const ty=document.createElement('span');ty.className='col-type';ty.textContent=opts.type;
   const sz=document.createElement('span');sz.className='col-size';sz.textContent=kb(v.bytes);
-  const dl=document.createElement('a');dl.className='dl';dl.textContent='download';
+  const dl=document.createElement('a');dl.className='dl';dl.textContent='\u2913';
+  dl.title='Download '+v.name; dl.setAttribute('aria-label','Download '+v.name);
   dl.href=DL(v.name);dl.setAttribute('download',v.name);
   dl.onclick=(e)=>e.stopPropagation();
-  sub.append(dt,ty,sz,dl);info.append(nm,sub);
+  sub.append(dt,ty,dl,sz);info.append(nm,sub);
   c.append(pk,th,info);
   c.onclick=()=>opts.open(v);
   return c; }
@@ -1423,7 +1467,11 @@ async function load(){
   msg.textContent="";
   lastSig=items.map(x=>x.name+":"+x.bytes).join("|");
   meta.textContent=items.length+" items \u00b7 agent seen "+(d.agent_last_seen??"?")+"s ago";
-  for(const v of items) grid.appendChild(card(v,{
+  ITEMS=items; markHead(); draw();
+}
+function draw(){
+  grid.innerHTML="";
+  for(const v of applySort()) grid.appendChild(card(v,{
     thumb:(x)=>"/t/"+encodeURIComponent(x.name.replace(/\\.mp4$/i,".jpg"))+"?v="+x.bytes, cue:"\u25B6", type:"MP4",
     open:(x)=>{const el=document.createElement("video");el.controls=true;el.autoplay=true;el.src="/v/"+encodeURIComponent(x.name);lb.querySelector(".slot").replaceChildren(el);lb.classList.add("on");}
   }));
@@ -1456,6 +1504,12 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
  .seg button{border:0;border-radius:0;padding:6px 11px;background:transparent;color:var(--dim)}
  .seg button.on{background:var(--acc);color:#06231f;font-weight:650}
  .seg button+button{border-left:1px solid var(--line)}
+ .srt{display:inline-flex;align-items:center;gap:6px;color:var(--dim);font-size:12.5px}
+ .srt select{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:7px;
+   padding:6px 8px;font-size:13px;font-family:inherit}
+ .srt button{padding:6px 9px;min-width:32px}
+ .dl{color:var(--dim);font-size:15px;text-decoration:none;line-height:1;padding:2px 4px;border-radius:5px}
+ .dl:hover{color:var(--acc);background:#1b2228}
  .card{background:var(--card);border:1px solid var(--line);position:relative;cursor:pointer}
  .card:hover{border-color:#31424e}
  .card.sel{background:var(--sel);border-color:var(--acc)}
@@ -1468,8 +1522,6 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
  .card:hover .pick,.card.sel .pick,body.anysel .pick{opacity:1}
  .name{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
    font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
- .dl{color:var(--acc);font-size:12px;text-decoration:none;white-space:nowrap}
- .dl:hover{text-decoration:underline}
  body.v-icons #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
    gap:14px;padding:18px}
  body.v-icons .card{border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
@@ -1479,6 +1531,7 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
  body.v-icons .name{display:block;margin-bottom:3px}
  body.v-icons .sub{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:11px}
  body.v-icons .sub .dl{margin-left:auto}
+ body.v-icons .col-size{margin-left:auto}
  body.v-icons .col-date{display:none}
  body.v-icons #head{display:none}
  body.v-list #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));
@@ -1492,12 +1545,20 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
  body.v-list .info{min-width:0;flex:1}
  body.v-list .sub{display:none}
  body.v-list #head{display:none}
+ /* ONE column definition, shared by the header and every row, so they cannot drift */
+ body.v-det{--cols:22px 34px minmax(0,1fr) 168px 62px 92px 108px}
  body.v-det #head{display:grid;position:sticky;top:52px;z-index:10;background:var(--bg);
-   grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;align-items:center;
+   grid-template-columns:var(--cols);gap:10px;align-items:center;
    padding:9px 26px;color:var(--dim);font-size:11px;font-weight:600;letter-spacing:.04em;
    text-transform:uppercase;border-bottom:1px solid var(--line)}
+ body.v-det #head span{cursor:pointer;user-select:none;display:flex;align-items:center;gap:4px}
+ body.v-det #head span.nosort{cursor:default}
+ body.v-det #head span:not(.nosort):hover{color:var(--ink)}
+ body.v-det #head .arrow{font-size:9px;opacity:0}
+ body.v-det #head span.act .arrow{opacity:1}
+ body.v-det #head span.act{color:var(--acc)}
  body.v-det #grid{display:block;padding:0 18px 24px}
- body.v-det .card{display:grid;grid-template-columns:22px 34px 1fr 170px 74px 88px 88px;gap:10px;
+ body.v-det .card{display:grid;grid-template-columns:var(--cols);gap:10px;
    align-items:center;padding:5px 8px;border:0;border-bottom:1px solid #1a2027;background:transparent}
  body.v-det .card:hover{background:var(--card2)}
  body.v-det .card.sel{background:var(--sel)}
@@ -1521,13 +1582,14 @@ const IMAGES_HTML = `<!doctype html><html lang="en"><head>
   <a class="btn" href="/">Bridge</a>
   <a class="btn" href="/gallery">Videos</a>
   <span class="seg"><button data-v="icons" class="on">Large icons</button><button data-v="list">List</button><button data-v="det">Details</button></span>
+  <label class="srt">Sort    <select id="sortBy"><option value="date">Date</option><option value="name">Name</option><option value="size">Size</option><option value="type">Type</option></select>    <button id="sortDir" title="Ascending / descending">&#8595;</button>  </label>
   <button id="reload">Reload</button>
   <button id="selAll">Select all</button>
   <button id="dlSel" disabled>Download selected</button>
   <span id="meta"></span>
 </header>
 <div id="msg">Loading…</div>
-<div id="head"><span></span><span></span><span>Name</span><span>Date modified</span><span>Type</span><span></span><span style="text-align:right">Size</span></div>
+<div id="head"><span class="nosort"></span><span class="nosort"></span><span data-s="name">Name<i class="arrow"></i></span><span data-s="date">Date modified<i class="arrow"></i></span><span data-s="type">Type<i class="arrow"></i></span><span class="nosort"></span><span data-s="size" style="justify-content:flex-end">Size<i class="arrow"></i></span></div>
 <div id="grid"></div>
 <div id="lb"><button id="lbx">&times;</button><div class="slot"></div></div>
 <script>
@@ -1547,6 +1609,35 @@ function setView(v){
   try{localStorage.setItem('afs_view',v);}catch(e){} }
 document.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>setView(b.dataset.v));
 setView((()=>{try{return localStorage.getItem('afs_view')||'icons';}catch(e){return 'icons';}})());
+let ITEMS=[], SORT={by:'date',dir:-1};
+function applySort(){
+  const by=SORT.by,d=SORT.dir;
+  const key=(x)=> by==='name'?x.name.toLowerCase()
+                 : by==='size'?x.bytes
+                 : by==='type'?(x.name.split('.').pop()||'')
+                 : (x.mtime||0);
+  return [...ITEMS].sort((a,b)=>{const A=key(a),B=key(b);
+    return (A<B?-1:A>B?1:0)*d || (a.name<b.name?-1:1); });
+}
+function markHead(){
+  document.querySelectorAll('#head span[data-s]').forEach(h=>{
+    const on=h.dataset.s===SORT.by;
+    h.classList.toggle('act',on);
+    h.querySelector('.arrow').textContent = SORT.dir<0?'\u25BC':'\u25B2'; });
+  const b=document.getElementById('sortDir'); if(b) b.innerHTML=SORT.dir<0?'&#8595;':'&#8593;';
+  const sel=document.getElementById('sortBy'); if(sel) sel.value=SORT.by;
+  try{localStorage.setItem('afs_sort',JSON.stringify(SORT));}catch(e){}
+}
+function setSort(by,dir){
+  SORT.by=by; SORT.dir=dir!==undefined?dir:(SORT.by===by?-SORT.dir:-1);
+  markHead(); draw();
+}
+try{const sv=JSON.parse(localStorage.getItem('afs_sort')||'null'); if(sv&&sv.by)SORT=sv;}catch(e){}
+const _sb=document.getElementById('sortBy'), _sd=document.getElementById('sortDir');
+if(_sb) _sb.onchange=(e)=>setSort(e.target.value,SORT.dir);
+if(_sd) _sd.onclick=()=>{SORT.dir=-SORT.dir;markHead();draw();};
+document.querySelectorAll('#head span[data-s]').forEach(h=>
+  h.onclick=()=>setSort(h.dataset.s, h.dataset.s===SORT.by?-SORT.dir:-1));
 function picks(){return [...document.querySelectorAll('.pick')];}
 function chosen(){return picks().filter(p=>p.checked).map(p=>p.dataset.name);}
 function sync(){
@@ -1585,10 +1676,11 @@ function card(v,opts){
   const dt=document.createElement('span');dt.className='col-date';dt.textContent=when(v.mtime);
   const ty=document.createElement('span');ty.className='col-type';ty.textContent=opts.type;
   const sz=document.createElement('span');sz.className='col-size';sz.textContent=kb(v.bytes);
-  const dl=document.createElement('a');dl.className='dl';dl.textContent='download';
+  const dl=document.createElement('a');dl.className='dl';dl.textContent='\u2913';
+  dl.title='Download '+v.name; dl.setAttribute('aria-label','Download '+v.name);
   dl.href=DL(v.name);dl.setAttribute('download',v.name);
   dl.onclick=(e)=>e.stopPropagation();
-  sub.append(dt,ty,sz,dl);info.append(nm,sub);
+  sub.append(dt,ty,dl,sz);info.append(nm,sub);
   c.append(pk,th,info);
   c.onclick=()=>opts.open(v);
   return c; }
@@ -1606,7 +1698,11 @@ async function load(){
   msg.textContent="";
   lastSig=items.map(x=>x.name+":"+x.bytes).join("|");
   meta.textContent=items.length+" items \u00b7 agent seen "+(d.agent_last_seen??"?")+"s ago";
-  for(const v of items) grid.appendChild(card(v,{
+  ITEMS=items; markHead(); draw();
+}
+function draw(){
+  grid.innerHTML="";
+  for(const v of applySort()) grid.appendChild(card(v,{
     thumb:(x)=>"/is/"+encodeURIComponent(x.name)+"?v="+x.bytes, cue:"", type:"JPG",
     open:(x)=>{const el=document.createElement("img");el.src="/i/"+encodeURIComponent(x.name)+"?v="+x.bytes;lb.querySelector(".slot").replaceChildren(el);lb.classList.add("on");}
   }));
