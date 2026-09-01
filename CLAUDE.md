@@ -441,6 +441,121 @@ benchmark: a `success` status proves the graph ran, not that the video is real.
 ⚠ VRAM at 30% means there is a lot of headroom: bigger model, higher resolution or longer clips are
 all available before the card is the limit.
 
+## ⭐ BRIDGE UI REDESIGNED + NOMENCLATURE FIXED — 2026-08-19 (Fable 5)
+
+**LIVE: https://ai-film-bridge.fleet-fefsba.workers.dev** (version `fbce610b`). Bob: *"i HATE the
+design"* + the nav named one place three different things.
+
+### The defect he reported, measured
+`/gallery` was called **"Gallery"** by the dashboard button, **"Videos"** by the link on the Images
+page, and **"Videos"** by its own `<h1>`. `/` was **"Bridge"** on subpages but `<h1>`
+*"Bridge online"* / `<title>` *"AI Film Studio — bridge"*. **`/test` was linked from NO page at all**
+(URL-only), and because `TEST_HTML()` cloned the videos page swapping just 3 strings, **its `<h1>`
+still read "Videos"** — the Test library was indistinguishable from the real one.
+⭐ **Root cause = duplication:** `GALLERY_HTML` and `IMAGES_HTML` were ~300 near-identical lines, and
+the dashboard used `<button onclick>` while subpages used `<a href>`. Three places typing labels by
+hand is what let them drift.
+
+### The fix is structural, not cosmetic — see memory [[one-name-per-destination]]
+- **`const NAV`** is the single source of truth; **`navHTML(activeId)`** renders the identical header
+  on all four pages. No page types a label.
+- **`FILE_PAGE({label,...})`** builds Videos / Images / Test from ONE builder — `<h1>` and `<title>`
+  derive from the same `label` argument, so they **cannot** disagree. `TEST_HTML()` keeps its name and
+  call signature (the route calls it).
+- **`navEntry()` throws at module init** on an unknown id ⇒ a future typo dies at deploy, not in prod.
+- **`/videos` is now canonical; `/gallery` still serves it** (additive alias, every bookmark works).
+- **`bridge/qa_nav.py`** is the regression test: fetches all 5 addresses and asserts nav labels,
+  `<h1>` and `<title>` agree. Run it after any UI change.
+
+### The design (locked by a Fable 5 judge over 2 rival directions)
+Instrument panel: full-bleed edge-to-edge, hairline rules instead of cards, radius 0, **one amber
+accent reserved for active-nav + live state**, tabular monospace numerics, `#head` + rows are
+**subgrids of one grid** so columns cannot misalign. Refusals encoded: no centred column, no card
+shadows, no gradients, no emoji, no external fonts. Full spec in the workflow's `LOCKED-DESIGN.md`.
+
+### Verified before and after deploy
+`node --check` + **module actually imported** (runs every placeholder assertion — a missing
+placeholder throws rather than shipping a hole) · **0 routes lost, 0 DOM ids lost** (diffed against
+the pre-redesign file) · all 4 pages: identical nav, `h1`==`title`==label, no `${` leak, no external
+asset · live browser QA authed: **0 console errors, no horizontal overflow**, grids populated
+(126 videos / 74 images), Details columns aligned.
+
+⚠ **Two real behaviour changes, both deliberate:**
+1. **The TEST page now POSTs `kind:"test"`, not the cloned `kind:"video"`.** The old page's
+   mark-used/remove wrote to a key `/api/test`'s `withState(kind="test")` never read, so **marks
+   silently vanished on reload**. They now persist.
+2. `.card.used` was amplified by the redesign into a full error-red box; reduced to a **left rail**
+   (red name + toggle kept — red-for-used is pre-existing intent, the alarming box was not).
+
+⚠ **Known, NOT fixed (server-side, not UI):** the Test page's posters come from `/t/`, which serves
+`<inbox>/get/thumbs/` — the **main** library's thumbnail folder. Test clips have no thumbs generated
+there, so posters can be missing. Needs the PC agent to generate thumbs for `out\test`, not a UI change.
+
+⚠ Backup of the pre-redesign worker: `worker.js.PRE-REDESIGN` (scratchpad) and `worker.js.PRE-TEST-GALLERY`.
+
+## ⭐⭐ "FOR VA" — SELECT ON THE BRIDGE, IT LANDS ON ONE PAGE WITH ITS CAPTION (2026-08-29, LIVE)
+Bob: *"we need to make a system, so that when I select any videos / images after production to be sent
+to the Bridge so my VA can download and use them... a proper post/comment/dramatic hook line... must go
+along with it on the bridge which can be copied (just like we did in the past) only thing now is, it'll
+be automated... so you can either create a text alongwith the video prompt... and then if its selected,
+send to the bridge along with the video download link."*
+
+**Two halves, and the automated half is the important one.**
+1. ⭐⭐ **THE CAPTION IS WRITTEN WITH THE PROMPT AND PUSHED AT ENQUEUE TIME.** `minimax-h3/estate/`
+   batch specs already carry `post` + `tags` per clip; `queue20m.py` now POSTs `/api/asset/meta` in
+   the same run that queues the renders, keyed on the exact filename the render will write
+   (`m_07_key_00001_.mp4`). **The row exists on the bridge before the file does**, so a clip can never
+   arrive uncaptioned. Every earlier batch pushed its captions by hand days later from a separate
+   `push_*_posts.py`, and one of those (2026-08-21) overwrote ten authored posts because nobody
+   checked the batch already carried its own.
+2. **Selection → `/va`.** New per-asset flag `va`; a **Send to VA** button on the toolbar of all four
+   libraries (Videos · Images · Test · Test images) sends everything ticked, and each card has its own
+   `send to VA` toggle. A flagged card shows an **amber left rail** — deliberately not red, so it
+   cannot be confused with the used state and both can be true at once.
+3. **`/va` — "For VA".** One row per flagged asset: poster (click to play), name/date/size/library,
+   the caption large and selectable with its hashtags, then **Copy post · Download · Mark posted ·
+   Take off list**. Counts read `Ready / Posted / Left`. Same login as every other page.
+
+### The design decisions worth keeping
+- ⭐ **`/va` reads the FOUR EXISTING library endpoints, not a new one.** Each library already knows its
+  own stream and thumbnail prefix, and a clip can legitimately live in two of them — guessing the
+  prefix from `asset_state.kind` is exactly the bug already recorded on `withState` (a caption written
+  under one kind was invisible under the other while the write reported `ok:true`). **The prefixes
+  travel with the source, never with the row.**
+- ⭐ **`va` behaves like `used`/`removed`: absent from the body means "leave it alone"**, so pressing
+  *mark used* can never clear a VA flag by omission. Verified live on a real asset — flag set,
+  caption/hashtags/used byte-identical afterwards, flag survives a mark-used, and unset restores.
+- ⚠ **`CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists**, so the column needed
+  its own `ALTER`. It was applied to the live D1 **before** deploying the code that reads it (350 rows,
+  0 flagged), and the in-code migration is a latched safety net that swallows only `duplicate column`.
+- ⚠ A poster that does not exist yet draws a quiet hatched frame, never the browser's broken-image
+  glyph — a row still has to read as a clip that exists.
+
+### How it was verified before deploy (worker.js is 145 KB with module-load assertions)
+Backup `worker.js.PRE-VA`. `node --check` on the file · **the browser JS extracted from both
+`String.raw` blocks and parse-checked separately, with a deliberately broken copy proving the checker
+can fail** · the module imported so every module-level assertion actually ran · then a **local harness**
+(`node` server serving the real `VA_HTML` + mocked library endpoints) driven with gstack `browse`:
+5 flagged items across 3 libraries, non-flagged excluded, counts right, Hide used, Mark posted,
+Take off list, Send-to-VA on a library page (4 cards flagged in one press), per-card toggle off,
+empty state, **0 console errors, no horizontal overflow at 420 px**. Then live: `/va` anon → 302 to
+login, `/va?k=` → 200, gallery items now carry `va`/`va_at`.
+🛑 **A grep of the generated HTML proves nothing** — that is how a dead page shipped on 2026-08-09.
+
+## MOBILE LAYER ADDED TO THE BRIDGE UI — 2026-08-19 (NOT yet deployed)
+
+Bob had to scroll sideways on his phone (390px: `/` overflowed 292px, `/videos` 192, `/images`+`/test`
+61). Fix = a pure-additive `@media (max-width:640px)` layer in `bridge/worker.js` (diff is 82 added
+lines, 0 removed; all ids/functions/routes survive): header stacks brand / nav strip / controls (all
+four NAV labels stay visible, no hamburger — Test stays reachable), the Details table collapses to
+stacked rows with `#head` hidden (sorting stays in the toolbar), Large icons goes 2-up, List one
+column, dashboard bands one column, 44px tap targets. ⚠ Two latent traps fixed inside the layer:
+v-list's `1fr` grid track = `minmax(auto,1fr)` let a nowrap filename inflate the track to 460px
+(fix `minmax(0,1fr)` + `min-width:0`), and an inline `.name` span can never ellipsize.
+Verified: node --check + module import (placeholder assertions), browser overflow **0 on every page
+and every view at 390x844 AND 360x800**, desktop 1440 unchanged (48px header, overflow 0).
+Pre-change backup: scratchpad `mobile/worker.js.PRE-MOBILE`. **NOT deployed — wrangler not run.**
+
 ## The bridge (BUILT + LIVE 2026-07-31)
 
 **https://ai-film-bridge.fleet-fefsba.workers.dev** — Cloudflare Worker + D1 on the Osanix account.
@@ -592,3 +707,40 @@ discipline and the cut — the four stages that are not the video model.**
 - ⚠ DaVinci Resolve free **on Linux cannot import or export H.264/H.265** — keep the edit in DNxHR
   and deliver with ffmpeg. Film grain / noise reduction / magic mask are Studio-only ($295).
 - Reddit was unreachable to every crawler route tried, so no community sentiment is in this research.
+
+## ✅ 2026-09-01 — AI-FILM-BRIDGE MOVED TO ITS OWN CLOUDFLARE ACCOUNT (VA was blocked)
+
+🟢 **NEW URL: https://ai-film-bridge.aifilm-c42d.workers.dev** (old:
+`ai-film-bridge.fleet-fefsba.workers.dev`). Account #3 of the 5-way split —
+`Rogerschristina773@gmail.com`, acct `f9a407a4303445d160f3bdd7ddbb6b1f`, D1
+`5da5a816-fee2-4c80-9fe2-6eb1211da6e7`. Token `/root/.config/cloudflare/fleet-03-aifilm.json`.
+⚠️ **Update `/root/.config/ai-film-bridge.json` → `url`** (still points at the old host).
+
+**Why now:** the old shared account was still capped from FleetView's runaway query, so every
+D1-backed bridge route answered `500 error code 1101` — confirmed by `wrangler tail` as the same
+`D1_ERROR: exceeded free tier daily row read limit`. The VA could not see or mark videos.
+
+**Verified live on the new URL:** panel signs in · **Videos tab: 130 items, 62 used, 68 unused**
+with captions and hashtags · marking used/unused round-trips (`POST /api/asset` → `ok:true`) ·
+**four real files downloaded, 4.0–18.8 MB each, HTTP 200** (the same files 500 on the old bridge).
+`asset_state` matches the source exactly: image 64/24 used · video 127/61 · test 182/47 ·
+testimage 20/8. `stats` 48,784 rows, `ledger` 63, `renders` 11, `agents` 2, `live` 2 — all exact.
+
+### 🛑 `jobs` COULD NOT BE MOVED — 167.7 MB, and D1 refuses it
+**761 of its 5,004 rows exceed D1's per-statement limit (biggest 218 KB)**, so the import dies with
+`statement too long: SQLITE_TOOBIG`. Same wall the news dumps hit. ⭐ **The D1 export API will
+produce a dump its own import API cannot ingest.** The table was therefore split out and left
+behind — it is render-queue history (full ComfyUI payloads at ~33 KB/row), nothing the panel or the
+VA reads, and the new `jobs` table is empty and working. To recover it later, replay those rows
+through the query API with **bound parameters** (the limit is on the SQL string, not the data).
+⚠️ This is also why `ai_film_bridge` was the 189 MB database — 88% of it was one table.
+
+### 🛑 THE BEAST STILL POINTS AT THE OLD BRIDGE
+The agent is a Windows scheduled task (`C:\ai-film-bridge`, `AIFilmBridge`) with the URL baked in;
+`/api/agents` shows `DESKTOP-SFLR7D9` last seen against the OLD host. **Downloads still work** —
+`/v/<file>` reaches the Beast through the tunnel address stored in the `live` table, which moved
+with the data — so the VA is fully unblocked. What will NOT work until Bob re-runs the installer on
+the rig is **new renders** (the agent polls `/api/poll` on the old URL):
+`iwr -useb https://raw.githubusercontent.com/oliveroliver10816/ai-film-studio/main/bridge/agent/install.ps1 | iex`
+⚠️ `install.ps1` in the repo still contains the OLD bridge URL — **it must be updated before he runs
+it**, or it will re-point the agent at the dead host.

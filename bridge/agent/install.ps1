@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$BridgeUrl = 'https://ai-film-bridge.fleet-fefsba.workers.dev'
+$BridgeUrl = 'https://ai-film-bridge.aifilm-c42d.workers.dev'
 $AgentUrl  = 'https://raw.githubusercontent.com/oliveroliver10816/ai-film-studio/main/bridge/agent/agent.ps1'
 $Root      = 'C:\ai-film-bridge'
 
